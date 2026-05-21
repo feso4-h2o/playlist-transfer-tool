@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from time import perf_counter
 from typing import Protocol
 
 from loguru import logger
@@ -93,6 +94,8 @@ def generate_candidates(
         "source track search queries generated",
         source_track=track_summary(source_track),
         query_count=len(queries),
+        query_budget=query_budget,
+        budgeted_query_count=min(len(queries), query_budget),
         destination_platform=destination.platform_name,
         per_query_limit=per_query_limit,
         candidate_limit=limit,
@@ -100,8 +103,19 @@ def generate_candidates(
 
     search_count = 0
     budgeted_queries = queries[:query_budget]
-    for query in budgeted_queries:
+    for query_index, query in enumerate(budgeted_queries, start=1):
         search_count += 1
+        MATCH_DIAGNOSTICS.debug(
+            "destination search query starting",
+            source_track=track_summary(source_track),
+            query=query,
+            query_index=query_index,
+            query_budget=query_budget,
+            budgeted_query_count=len(budgeted_queries),
+            generated_query_count=len(queries),
+            destination_platform=destination.platform_name,
+            per_query_limit=per_query_limit,
+        )
         query_candidates = _search_destination(
             destination,
             query,
@@ -112,6 +126,10 @@ def generate_candidates(
             "destination search query completed",
             source_track=track_summary(source_track),
             query=query,
+            query_index=query_index,
+            query_budget=query_budget,
+            budgeted_query_count=len(budgeted_queries),
+            generated_query_count=len(queries),
             destination_platform=destination.platform_name,
             candidate_count=len(query_candidates),
         )
@@ -120,6 +138,10 @@ def generate_candidates(
                 "destination search candidate returned",
                 source_track=track_summary(source_track),
                 query=query,
+                query_index=query_index,
+                query_budget=query_budget,
+                budgeted_query_count=len(budgeted_queries),
+                generated_query_count=len(queries),
                 destination_platform=destination.platform_name,
                 candidate=candidate_summary(candidate),
             )
@@ -135,6 +157,10 @@ def generate_candidates(
                 "destination search stopped after confident staged result",
                 source_track=track_summary(source_track),
                 query=query,
+                query_index=query_index,
+                query_budget=query_budget,
+                budgeted_query_count=len(budgeted_queries),
+                generated_query_count=len(queries),
                 destination_platform=destination.platform_name,
                 search_count=search_count,
                 decision_status=interim_decision.status.value,
@@ -154,6 +180,9 @@ def generate_candidates(
         source_track=track_summary(source_track),
         destination_platform=destination.platform_name,
         search_count=search_count,
+        query_budget=query_budget,
+        budgeted_query_count=len(budgeted_queries),
+        generated_query_count=len(queries),
         unique_candidate_count=len(by_identity),
         returned_candidate_count=len(result),
     )
@@ -199,13 +228,42 @@ def _search_destination(
                 candidate_count=len(cached),
             )
             return cached
+        MATCH_DIAGNOSTICS.debug(
+            "destination search cache miss",
+            query=query,
+            destination_platform=destination.platform_name,
+            per_query_limit=limit,
+        )
+    start = perf_counter()
+    MATCH_DIAGNOSTICS.debug(
+        "destination search api call starting",
+        query=query,
+        destination_platform=destination.platform_name,
+        per_query_limit=limit,
+    )
     candidates = destination.search_tracks(query, limit=limit)
+    elapsed_seconds = perf_counter() - start
+    MATCH_DIAGNOSTICS.debug(
+        "destination search api call finished",
+        query=query,
+        destination_platform=destination.platform_name,
+        per_query_limit=limit,
+        candidate_count=len(candidates),
+        elapsed_seconds=round(elapsed_seconds, 3),
+    )
     if search_cache is not None:
         search_cache.save_cached_search_results(
             destination.platform_name,
             query,
             limit,
             candidates,
+        )
+        MATCH_DIAGNOSTICS.debug(
+            "destination search cache stored",
+            query=query,
+            destination_platform=destination.platform_name,
+            per_query_limit=limit,
+            candidate_count=len(candidates),
         )
     return candidates
 

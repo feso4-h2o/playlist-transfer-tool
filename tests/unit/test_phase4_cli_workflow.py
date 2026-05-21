@@ -958,7 +958,7 @@ def test_match_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) 
     assert [event.phase for event in events].count("match") == 5
 
 
-def test_match_hides_progress_when_logging_is_enabled(tmp_path, monkeypatch) -> None:
+def test_match_hides_progress_when_console_logging_is_enabled(tmp_path, monkeypatch) -> None:
     config_path, _, _, _ = _phase4_fixture(tmp_path)
 
     def fail_progress():
@@ -969,7 +969,25 @@ def test_match_hides_progress_when_logging_is_enabled(tmp_path, monkeypatch) -> 
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
 
     assert main(["match", "--config", str(config_path), "-v"]) == 0
+
+
+def test_match_uses_progress_when_debug_log_is_enabled(tmp_path, monkeypatch) -> None:
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
+    events = []
+
+    class FakeProgress:
+        def __enter__(self):
+            return events.append
+
+        def __exit__(self, exc_type, exc, traceback):
+            del exc_type, exc, traceback
+
+    monkeypatch.setattr("playlist_porter.cli._RichProgressReporter", FakeProgress)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+
     assert main(["match", "--config", str(config_path), "-l"]) == 0
+    assert [event.phase for event in events].count("match") == 5
 
 
 def test_write_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) -> None:

@@ -645,14 +645,43 @@ def _match_playlist_incrementally(
                     destination_platform=destination.platform_name,
                 )
                 continue
+        WORKFLOW_DIAGNOSTICS.debug(
+            "match track starting",
+            run_id=transfer_run_id,
+            source_track=track_summary(track),
+            track_index=index,
+            total_count=total,
+            pending_decision_count=len(pending),
+            completed_count=completed_count,
+            destination_platform=destination.platform_name,
+        )
         try:
             decision = match_track(track, destination, search_cache=repository)
         except (CircuitBreakerOpen, RateLimitExceeded, RetryBudgetExceeded) as exc:
             if pending:
+                WORKFLOW_DIAGNOSTICS.debug(
+                    "persisting pending match decisions before pause",
+                    run_id=transfer_run_id,
+                    pending_decision_count=len(pending),
+                    completed_count=completed_count,
+                    track_index=index,
+                    total_count=total,
+                )
                 repository.save_match_decisions(transfer_run_id, pending)
                 completed_count += len(pending)
                 pending.clear()
             repository.sync_metrics(transfer_run_id)
+            WORKFLOW_DIAGNOSTICS.debug(
+                "match run pausing after provider error",
+                run_id=transfer_run_id,
+                source_track=track_summary(track),
+                track_index=index,
+                total_count=total,
+                completed_count=completed_count,
+                destination_platform=destination.platform_name,
+                retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+                error=str(exc),
+            )
             raise _match_pause_from_exception(
                 exc,
                 transfer_run_id=transfer_run_id,
@@ -662,7 +691,27 @@ def _match_playlist_incrementally(
             ) from exc
         decisions.append(decision)
         pending.append(decision)
+        WORKFLOW_DIAGNOSTICS.debug(
+            "match track finished",
+            run_id=transfer_run_id,
+            source_track=track_summary(track),
+            track_index=index,
+            total_count=total,
+            status=decision.status.value,
+            candidate_count=len(decision.candidates),
+            pending_decision_count=len(pending),
+            completed_count=completed_count,
+            destination_platform=destination.platform_name,
+        )
         if len(pending) >= save_batch_size:
+            WORKFLOW_DIAGNOSTICS.debug(
+                "persisting match decision batch",
+                run_id=transfer_run_id,
+                pending_decision_count=len(pending),
+                completed_count=completed_count,
+                track_index=index,
+                total_count=total,
+            )
             repository.save_match_decisions(transfer_run_id, pending)
             completed_count += len(pending)
             pending.clear()
@@ -674,6 +723,13 @@ def _match_playlist_incrementally(
             label=track.title,
         )
     if pending:
+        WORKFLOW_DIAGNOSTICS.debug(
+            "persisting final match decision batch",
+            run_id=transfer_run_id,
+            pending_decision_count=len(pending),
+            completed_count=completed_count,
+            total_count=total,
+        )
         repository.save_match_decisions(transfer_run_id, pending)
         completed_count += len(pending)
     logger.info(

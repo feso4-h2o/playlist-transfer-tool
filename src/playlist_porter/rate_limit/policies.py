@@ -151,13 +151,27 @@ class RollingWindowLimiter:
 
         now = self.clock()
         self._prune(now)
+        current_count = len(self._request_times)
         if len(self._request_times) >= self.max_requests:
             wait_seconds = self.window_seconds - (now - self._request_times[0])
             if wait_seconds > 0:
+                logger.debug(
+                    "rolling window limiter sleeping",
+                    current_window_count=current_count,
+                    max_requests=self.max_requests,
+                    window_seconds=self.window_seconds,
+                    wait_seconds=round(wait_seconds, 3),
+                )
                 self.sleep(wait_seconds)
                 now = self.clock()
                 self._prune(now)
         self._request_times.append(now)
+        logger.debug(
+            "rolling window limiter slot reserved",
+            current_window_count=len(self._request_times),
+            max_requests=self.max_requests,
+            window_seconds=self.window_seconds,
+        )
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.window_seconds
@@ -193,9 +207,20 @@ class RequestPacer:
         if last_started_at is not None:
             wait_seconds = interval - (now - last_started_at)
             if wait_seconds > 0:
+                logger.debug(
+                    "request pacer sleeping",
+                    request_kind=request_kind,
+                    interval_seconds=interval,
+                    wait_seconds=round(wait_seconds, 3),
+                )
                 self.sleep(wait_seconds)
                 now = self.clock()
         self._last_started_at[request_kind] = now
+        logger.debug(
+            "request pacer slot reserved",
+            request_kind=request_kind,
+            interval_seconds=interval,
+        )
 
 
 class SpotifyRateLimitPolicy:
@@ -220,8 +245,22 @@ class SpotifyRateLimitPolicy:
         for attempt in range(1, self.backoff.max_attempts + 1):
             if self.limiter is not None:
                 self.limiter.wait_for_slot()
+            started_at = time.monotonic()
+            logger.debug(
+                "spotify operation attempt starting",
+                operation=operation_name,
+                attempt=attempt,
+                max_attempts=self.backoff.max_attempts,
+            )
             try:
-                return operation()
+                result = operation()
+                logger.debug(
+                    "spotify operation attempt succeeded",
+                    operation=operation_name,
+                    attempt=attempt,
+                    elapsed_seconds=round(time.monotonic() - started_at, 3),
+                )
+                return result
             except RetryPolicyError as exc:
                 if not _is_retryable(exc.category):
                     logger.error(
@@ -352,6 +391,14 @@ class QQMusicRateLimitPolicy:
         self._raise_if_circuit_open(operation_name)
         for attempt in range(1, self.backoff.max_attempts + 1):
             self.pacer.wait(request_kind)
+            started_at = time.monotonic()
+            logger.debug(
+                "qqmusic operation attempt starting",
+                operation=operation_name,
+                request_kind=request_kind,
+                attempt=attempt,
+                max_attempts=self.backoff.max_attempts,
+            )
             try:
                 result = operation()
             except RetryPolicyError as exc:
@@ -417,6 +464,13 @@ class QQMusicRateLimitPolicy:
                 self.sleep(delay)
             else:
                 self._consecutive_failures = 0
+                logger.debug(
+                    "qqmusic operation attempt succeeded",
+                    operation=operation_name,
+                    request_kind=request_kind,
+                    attempt=attempt,
+                    elapsed_seconds=round(time.monotonic() - started_at, 3),
+                )
                 return result
         raise AssertionError("retry loop exited unexpectedly")
 
