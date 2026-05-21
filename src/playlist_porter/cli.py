@@ -37,6 +37,7 @@ from playlist_porter.review.terminal import (
     run_interactive_review,
 )
 from playlist_porter.workflow import (
+    MatchRunPaused,
     PreflightError,
     execute_transfer_run,
     run_transfer,
@@ -151,19 +152,39 @@ def _main(argv: list[str] | None = None) -> int:
             output_format=config.report_format,
             restart=bool(_coalesce(defaults.restart, False)),
         )
-        with _progress_context(logging_setup) as progress_reporter:
-            result = run_transfer(
-                config,
-                source_platform=source_platform,
-                destination_platform=destination_platform,
-                source_playlist_id=source_playlist,
-                dry_run=True,
-                restart=_coalesce(defaults.restart, False),
-                destination_playlist_id=write_defaults.destination_playlist_id,
-                create_playlist_name=write_defaults.create_playlist,
-                destination_target_type=write_defaults.destination_target_type,
-                progress_reporter=progress_reporter,
+        try:
+            with _progress_context(logging_setup) as progress_reporter:
+                result = run_transfer(
+                    config,
+                    source_platform=source_platform,
+                    destination_platform=destination_platform,
+                    source_playlist_id=source_playlist,
+                    dry_run=True,
+                    restart=_coalesce(defaults.restart, False),
+                    destination_playlist_id=write_defaults.destination_playlist_id,
+                    create_playlist_name=write_defaults.create_playlist,
+                    destination_target_type=write_defaults.destination_target_type,
+                    progress_reporter=progress_reporter,
+                )
+        except MatchRunPaused as exc:
+            update_config_run_id(args.config, exc.transfer_run_id)
+            logger.warning(
+                "match command paused",
+                run_id=exc.transfer_run_id,
+                destination_platform=exc.destination_platform,
+                completed=exc.completed_count,
+                total=exc.total_count,
+                retry_after_seconds=exc.retry_after_seconds,
+                reason=exc.reason,
             )
+            print(f"run id: {exc.transfer_run_id}")
+            print("mode: match paused")
+            print(f"matched: {exc.completed_count}/{exc.total_count}")
+            print(f"reason: {exc.reason}")
+            if exc.retry_after_seconds is not None:
+                print(f"retry after: {_format_seconds(exc.retry_after_seconds)}")
+            print(f"resume later with: playlist-porter match --config {args.config}")
+            return 1
         update_config_run_id(args.config, result.transfer_run_id)
         logger.info(
             "match command finished",
@@ -429,6 +450,22 @@ def _required(value, *, setting: str):
     if value is None:
         raise SystemExit(f"{setting} is required; set it in config")
     return value
+
+
+def _format_seconds(seconds: float) -> str:
+    rounded = int(seconds)
+    if rounded < 60:
+        return f"{seconds:g}s"
+    hours, remainder = divmod(rounded, 3600)
+    minutes, seconds_part = divmod(remainder, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if seconds_part or not parts:
+        parts.append(f"{seconds_part}s")
+    return " ".join(parts)
 
 
 def _resolve_platform(value: str | None, *, setting: str):
