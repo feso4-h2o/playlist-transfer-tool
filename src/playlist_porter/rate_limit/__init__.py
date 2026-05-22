@@ -1,6 +1,7 @@
 """Rate-limit policy package."""
 
 from playlist_porter.rate_limit.policies import (
+    AdaptiveRequestPacer,
     AuthenticationFailure,
     BackoffConfig,
     CircuitBreakerOpen,
@@ -12,12 +13,16 @@ from playlist_porter.rate_limit.policies import (
     RetryPolicyError,
     RollingWindowLimiter,
     SpotifyRateLimitPolicy,
+    SpotifyRequestKind,
     TemporaryServerError,
     TransientNetworkError,
     ValidationFailure,
+    current_rate_limit_context,
+    rate_limit_context,
 )
 
 __all__ = [
+    "AdaptiveRequestPacer",
     "AuthenticationFailure",
     "BackoffConfig",
     "CircuitBreakerOpen",
@@ -29,7 +34,10 @@ __all__ = [
     "RetryPolicyError",
     "RollingWindowLimiter",
     "SpotifyRateLimitPolicy",
+    "SpotifyRequestKind",
     "TemporaryServerError",
     "TransientNetworkError",
     "ValidationFailure",
+    "current_rate_limit_context",
+    "rate_limit_context",
 ]

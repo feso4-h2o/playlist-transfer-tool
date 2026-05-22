@@ -5,9 +5,11 @@ from __future__ import annotations
 import random as random_module
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, TypeVar
+from typing import Any, Literal, TypeVar
 
 from loguru import logger
 
@@ -17,6 +19,11 @@ Clock = Callable[[], float]
 Sleeper = Callable[[float], None]
 RandomSource = Callable[[], float]
 RequestKind = Literal["read", "write"]
+SpotifyRequestKind = Literal["default", "search"]
+_request_context: ContextVar[dict[str, Any] | None] = ContextVar(
+    "playlist_porter_rate_limit_context",
+    default=None,
+)
 
 
 class RetryCategory(StrEnum):
@@ -83,21 +90,6 @@ class ValidationFailure(RetryPolicyError):
 class RetryBudgetExceeded(RuntimeError):
     """Raised when a retryable operation exhausts its retry budget."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        operation_name: str | None = None,
-        attempts: int | None = None,
-        category: RetryCategory | None = None,
-        retry_after_seconds: float | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.operation_name = operation_name
-        self.attempts = attempts
-        self.category = category
-        self.retry_after_seconds = retry_after_seconds
-
 
 class CircuitBreakerOpen(RuntimeError):
     """Raised when repeated QQ Music failures should pause transfer work."""
@@ -105,6 +97,24 @@ class CircuitBreakerOpen(RuntimeError):
     def __init__(self, message: str, *, retry_after_seconds: float) -> None:
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+
+
+@contextmanager
+def rate_limit_context(**metadata: Any):
+    """Bind request metadata for retry/pacing diagnostics inside the current call."""
+
+    current = _request_context.get() or {}
+    token = _request_context.set({**current, **metadata})
+    try:
+        yield
+    finally:
+        _request_context.reset(token)
+
+
+def current_rate_limit_context() -> dict[str, Any]:
+    """Return request metadata bound for the current rate-limited operation."""
+
+    return dict(_request_context.get() or {})
 
 
 @dataclass(frozen=True)
@@ -198,6 +208,58 @@ class RequestPacer:
         self._last_started_at[request_kind] = now
 
 
+@dataclass
+class AdaptiveRequestPacer:
+    """Pace request starts and allow a provider throttle to slow later traffic."""
+
+    baseline_interval_seconds: float = 1.0
+    throttled_interval_seconds: float = 2.0
+    clock: Clock = time.monotonic
+    sleep: Sleeper = time.sleep
+    _last_started_at: float | None = None
+    _slowed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.baseline_interval_seconds < 0:
+            raise ValueError("baseline_interval_seconds must be non-negative")
+        if self.throttled_interval_seconds < self.baseline_interval_seconds:
+            raise ValueError(
+                "throttled_interval_seconds must be at least baseline_interval_seconds"
+            )
+
+    @property
+    def interval_seconds(self) -> float:
+        """Return the currently active interval."""
+
+        if self._slowed:
+            return self.throttled_interval_seconds
+        return self.baseline_interval_seconds
+
+    @property
+    def slowed(self) -> bool:
+        """Return whether the pacer has entered the throttled profile."""
+
+        return self._slowed
+
+    def wait(self) -> None:
+        """Wait until the next request may start, then reserve that start time."""
+
+        now = self.clock()
+        if self._last_started_at is not None:
+            wait_seconds = self.interval_seconds - (now - self._last_started_at)
+            if wait_seconds > 0:
+                self.sleep(wait_seconds)
+                now = self.clock()
+        self._last_started_at = now
+
+    def slow_down(self) -> bool:
+        """Switch to the throttled interval and return whether this changed state."""
+
+        was_slowed = self._slowed
+        self._slowed = True
+        return not was_slowed
+
+
 class SpotifyRateLimitPolicy:
     """Spotify retry policy with rolling-window local limiting."""
 
@@ -205,21 +267,31 @@ class SpotifyRateLimitPolicy:
         self,
         *,
         limiter: RollingWindowLimiter | None = None,
+        search_pacer: AdaptiveRequestPacer | None = None,
         backoff: BackoffConfig | None = None,
         sleep: Sleeper = time.sleep,
         random: RandomSource = random_module.random,
     ) -> None:
         self.limiter = limiter
+        self.search_pacer = search_pacer
         self.backoff = backoff or BackoffConfig(max_attempts=4, max_seconds=30.0)
         self.sleep = sleep
         self.random = random
 
-    def execute(self, operation_name: str, operation: Callable[[], T]) -> T:
+    def execute(
+        self,
+        operation_name: str,
+        operation: Callable[[], T],
+        *,
+        request_kind: SpotifyRequestKind = "default",
+    ) -> T:
         """Run an adapter operation under Spotify retry behavior."""
 
         for attempt in range(1, self.backoff.max_attempts + 1):
             if self.limiter is not None:
                 self.limiter.wait_for_slot()
+            if request_kind == "search" and self.search_pacer is not None:
+                self.search_pacer.wait()
             try:
                 return operation()
             except RetryPolicyError as exc:
@@ -231,6 +303,23 @@ class SpotifyRateLimitPolicy:
                         error=exc,
                     )
                     raise
+                if request_kind == "search" and isinstance(exc, RateLimitExceeded):
+                    self._log_spotify_search_throttle(
+                        operation_name,
+                        attempt=attempt,
+                        retry_after_seconds=exc.retry_after_seconds,
+                        action=(
+                            "pause_for_resume"
+                            if (
+                                attempt >= self.backoff.max_attempts
+                                or _retry_after_exceeds_budget(
+                                    exc,
+                                    self.backoff.max_seconds,
+                                )
+                            )
+                            else "retry_with_budget"
+                        ),
+                    )
                 if _retry_after_exceeds_budget(exc, self.backoff.max_seconds):
                     logger.warning(
                         "spotify retry-after exceeds retry budget",
@@ -246,11 +335,7 @@ class SpotifyRateLimitPolicy:
                             attempts=attempt,
                             last_error=exc,
                         )
-                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s",
-                        operation_name=operation_name,
-                        attempts=attempt,
-                        category=exc.category,
-                        retry_after_seconds=exc.retry_after_seconds,
+                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s"
                     ) from exc
                 if attempt >= self.backoff.max_attempts:
                     logger.warning(
@@ -265,11 +350,7 @@ class SpotifyRateLimitPolicy:
                             operation_name,
                             attempts=self.backoff.max_attempts,
                             last_error=exc,
-                        ),
-                        operation_name=operation_name,
-                        attempts=self.backoff.max_attempts,
-                        category=exc.category,
-                        retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+                        )
                     ) from exc
                 delay = self._delay_for(exc, retry_index=attempt)
                 logger.warning(
@@ -284,13 +365,45 @@ class SpotifyRateLimitPolicy:
                 self.sleep(delay)
         raise AssertionError("retry loop exited unexpectedly")
 
-    def wrap(self, operation_name: str, operation: Callable[..., T]) -> Callable[..., T]:
+    def wrap(
+        self,
+        operation_name: str,
+        operation: Callable[..., T],
+        *,
+        request_kind: SpotifyRequestKind = "default",
+    ) -> Callable[..., T]:
         """Return an adapter-method wrapper that applies this policy."""
 
         def wrapped(*args: object, **kwargs: object) -> T:
-            return self.execute(operation_name, lambda: operation(*args, **kwargs))
+            return self.execute(
+                operation_name,
+                lambda: operation(*args, **kwargs),
+                request_kind=request_kind,
+            )
 
         return wrapped
+
+    def _log_spotify_search_throttle(
+        self,
+        operation_name: str,
+        *,
+        attempt: int,
+        retry_after_seconds: float | None,
+        action: str,
+    ) -> None:
+        logger.warning(
+            "spotify search throttled",
+            operation=operation_name,
+            attempt=attempt,
+            retry_after_seconds=retry_after_seconds,
+            action=action,
+            search_interval_seconds=(
+                self.search_pacer.interval_seconds
+                if self.search_pacer is not None
+                else None
+            ),
+            **current_rate_limit_context(),
+        )
 
     def _delay_for(self, exc: RetryPolicyError, *, retry_index: int) -> float:
         retry_after = getattr(exc, "retry_after_seconds", None)
@@ -379,11 +492,7 @@ class QQMusicRateLimitPolicy:
                             attempts=attempt,
                             last_error=exc,
                         )
-                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s",
-                        operation_name=operation_name,
-                        attempts=attempt,
-                        category=exc.category,
-                        retry_after_seconds=exc.retry_after_seconds,
+                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s"
                     ) from exc
                 if attempt >= self.backoff.max_attempts:
                     logger.warning(
@@ -398,11 +507,7 @@ class QQMusicRateLimitPolicy:
                             operation_name,
                             attempts=self.backoff.max_attempts,
                             last_error=exc,
-                        ),
-                        operation_name=operation_name,
-                        attempts=self.backoff.max_attempts,
-                        category=exc.category,
-                        retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+                        )
                     ) from exc
                 delay = self._full_jitter_delay(retry_index=attempt)
                 logger.warning(
@@ -511,6 +616,7 @@ def _retry_budget_message(
 
 __all__ = [
     "AuthenticationFailure",
+    "AdaptiveRequestPacer",
     "BackoffConfig",
     "CircuitBreakerOpen",
     "QQMusicRateLimitPolicy",
@@ -520,8 +626,11 @@ __all__ = [
     "RetryCategory",
     "RetryPolicyError",
     "RollingWindowLimiter",
+    "SpotifyRequestKind",
     "SpotifyRateLimitPolicy",
     "TemporaryServerError",
     "TransientNetworkError",
     "ValidationFailure",
+    "current_rate_limit_context",
+    "rate_limit_context",
 ]

@@ -1,6 +1,7 @@
 import pytest
 
 from playlist_porter.rate_limit import (
+    AdaptiveRequestPacer,
     AuthenticationFailure,
     BackoffConfig,
     CircuitBreakerOpen,
@@ -51,6 +52,41 @@ def test_spotify_retry_after_is_honored_before_exponential_fallback() -> None:
     assert clock.sleeps == [7]
 
 
+def test_spotify_search_pacer_is_not_enabled_by_default() -> None:
+    policy = SpotifyRateLimitPolicy()
+
+    assert policy.search_pacer is None
+
+
+def test_spotify_search_short_retry_after_retries_without_adaptive_slowdown() -> None:
+    clock = FakeClock()
+    calls = 0
+    policy = SpotifyRateLimitPolicy(
+        search_pacer=AdaptiveRequestPacer(
+            baseline_interval_seconds=1,
+            throttled_interval_seconds=2,
+            clock=clock.monotonic,
+            sleep=clock.sleep,
+        ),
+        backoff=BackoffConfig(max_attempts=2, initial_seconds=1, max_seconds=10),
+        sleep=clock.sleep,
+        random=lambda: 0.0,
+    )
+
+    def operation() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RateLimitExceeded(retry_after_seconds=1)
+        return "ok"
+
+    assert policy.execute("spotify track search", operation, request_kind="search") == "ok"
+    assert policy.search_pacer.slowed is False
+    assert policy.execute("spotify track search", lambda: "next", request_kind="search") == "next"
+    assert calls == 2
+    assert clock.sleeps == [1, 1]
+
+
 def test_spotify_retry_budget_exhaustion_mentions_last_rate_limit_details() -> None:
     clock = FakeClock()
     policy = SpotifyRateLimitPolicy(
@@ -72,6 +108,7 @@ def test_spotify_retry_budget_exhaustion_mentions_last_rate_limit_details() -> N
     assert "spotify playlist items exhausted retry budget after 2 attempts" in message
     assert "last throttled error: HTTP 429 for /v1/playlists/playlist-1/tracks" in message
     assert "retry after: 7s" in message
+    assert exc_info.value.retry_after_seconds == 7
     assert clock.sleeps == [7]
 
 
@@ -97,6 +134,7 @@ def test_spotify_long_retry_after_fails_without_day_long_sleep() -> None:
     message = str(exc_info.value)
     assert "retry after: 86400s" in message
     assert "retry after exceeds max retry delay: 30s" in message
+    assert exc_info.value.retry_after_seconds == 86400
     assert clock.sleeps == []
 
 
