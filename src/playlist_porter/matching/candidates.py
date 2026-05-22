@@ -21,9 +21,50 @@ from playlist_porter.normalization import (
 )
 from playlist_porter.platforms.base import BasePlatform
 from playlist_porter.progress import ProgressReporter, report_progress
+from playlist_porter.rate_limit import rate_limit_context
 
 MATCH_DIAGNOSTICS = diagnostic_logger("match")
 DEFAULT_MAX_QUERIES_PER_TRACK = 4
+
+
+class FreshSearchBudgetExceeded(RuntimeError):
+    """Raised when live matching should pause before another uncached search."""
+
+    def __init__(
+        self,
+        *,
+        destination_platform: str,
+        search_budget: int,
+        used_search_count: int,
+    ) -> None:
+        self.destination_platform = destination_platform
+        self.search_budget = search_budget
+        self.used_search_count = used_search_count
+        super().__init__(
+            f"{destination_platform} fresh destination search budget exhausted: "
+            f"{used_search_count}/{search_budget}"
+        )
+
+
+class FreshSearchBudget:
+    """Per-invocation budget for uncached destination search calls."""
+
+    def __init__(self, limit: int) -> None:
+        if limit < 1:
+            raise ValueError("fresh search budget limit must be at least 1")
+        self.limit = limit
+        self.used = 0
+
+    def reserve(self, *, destination_platform: str) -> None:
+        """Reserve one fresh provider search or raise before exceeding the limit."""
+
+        if self.used >= self.limit:
+            raise FreshSearchBudgetExceeded(
+                destination_platform=destination_platform,
+                search_budget=self.limit,
+                used_search_count=self.used,
+            )
+        self.used += 1
 
 
 class DestinationSearchCache(Protocol):
@@ -77,6 +118,7 @@ def generate_candidates(
     config: ScoringConfig | None = None,
     search_cache: DestinationSearchCache | None = None,
     max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
+    fresh_search_budget: FreshSearchBudget | None = None,
 ) -> list[TrackCandidate]:
     """Search a destination adapter in stages and de-duplicate results."""
 
@@ -100,13 +142,18 @@ def generate_candidates(
 
     search_count = 0
     budgeted_queries = queries[:query_budget]
-    for query in budgeted_queries:
+    for query_index, query in enumerate(budgeted_queries, start=1):
         search_count += 1
         query_candidates = _search_destination(
             destination,
             query,
             per_query_limit,
             search_cache=search_cache,
+            query_index=query_index,
+            query_budget=query_budget,
+            budgeted_query_count=len(budgeted_queries),
+            generated_query_count=len(queries),
+            fresh_search_budget=fresh_search_budget,
         )
         MATCH_DIAGNOSTICS.debug(
             "destination search query completed",
@@ -184,6 +231,11 @@ def _search_destination(
     limit: int,
     *,
     search_cache: DestinationSearchCache | None,
+    query_index: int,
+    query_budget: int,
+    budgeted_query_count: int,
+    generated_query_count: int,
+    fresh_search_budget: FreshSearchBudget | None,
 ) -> list[TrackCandidate]:
     if search_cache is not None:
         cached = search_cache.load_cached_search_results(
@@ -199,7 +251,18 @@ def _search_destination(
                 candidate_count=len(cached),
             )
             return cached
-    candidates = destination.search_tracks(query, limit=limit)
+    if fresh_search_budget is not None:
+        fresh_search_budget.reserve(destination_platform=destination.platform_name)
+    with rate_limit_context(
+        destination_platform=destination.platform_name,
+        query=query,
+        query_index=query_index,
+        query_budget=query_budget,
+        budgeted_query_count=budgeted_query_count,
+        generated_query_count=generated_query_count,
+        per_query_limit=limit,
+    ):
+        candidates = destination.search_tracks(query, limit=limit)
     if search_cache is not None:
         search_cache.save_cached_search_results(
             destination.platform_name,
@@ -234,6 +297,7 @@ def match_track(
     config: ScoringConfig | None = None,
     search_cache: DestinationSearchCache | None = None,
     max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
+    fresh_search_budget: FreshSearchBudget | None = None,
 ) -> MatchDecision:
     """Generate candidates and assign one match decision for a source track."""
 
@@ -259,6 +323,7 @@ def match_track(
         config=scoring_config,
         search_cache=search_cache,
         max_queries_per_track=max_queries_per_track,
+        fresh_search_budget=fresh_search_budget,
     )
     decision = decide_match(source_track, candidates, config=scoring_config)
     source_evidence = _source_public_link_evidence(source_track)
@@ -291,6 +356,7 @@ def match_playlist(
     progress_reporter: ProgressReporter | None = None,
     search_cache: DestinationSearchCache | None = None,
     max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
+    fresh_search_budget: FreshSearchBudget | None = None,
 ) -> list[MatchDecision]:
     """Match all source playlist tracks against a destination adapter."""
 
@@ -312,6 +378,7 @@ def match_playlist(
                 config=config,
                 search_cache=search_cache,
                 max_queries_per_track=max_queries_per_track,
+                fresh_search_budget=fresh_search_budget,
             )
         )
         report_progress(
@@ -334,6 +401,8 @@ def match_playlist(
 
 __all__ = [
     "DEFAULT_MAX_QUERIES_PER_TRACK",
+    "FreshSearchBudget",
+    "FreshSearchBudgetExceeded",
     "build_search_queries",
     "generate_candidates",
     "match_playlist",

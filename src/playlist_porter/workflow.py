@@ -23,7 +23,12 @@ from playlist_porter.diagnostics import (
     track_summary,
     write_pair_snapshot,
 )
-from playlist_porter.matching.candidates import match_track
+from playlist_porter.matching.candidates import (
+    DEFAULT_MAX_QUERIES_PER_TRACK,
+    FreshSearchBudget,
+    FreshSearchBudgetExceeded,
+    match_track,
+)
 from playlist_porter.matching.status import MatchStatus
 from playlist_porter.models import MatchDecision, Playlist, TrackCandidate, TransferRun
 from playlist_porter.persistence.exports import export_reports
@@ -46,6 +51,9 @@ WRITABLE_AUTO_STATUSES = {
     MatchStatus.METADATA_HIGH_CONFIDENCE,
 }
 MATCH_SAVE_BATCH_SIZE = 10
+LIVE_MATCH_DESTINATIONS = {"spotify", "qqmusic"}
+LIVE_MATCH_FRESH_SEARCH_BUDGET = 500
+LIVE_MATCH_MAX_QUERIES_PER_TRACK = 1
 
 PlatformName = Literal["mock", "spotify", "qqmusic"]
 DestinationTargetType = Literal["playlist", "liked_songs"]
@@ -616,6 +624,15 @@ def _match_playlist_incrementally(
     decisions: list[MatchDecision] = []
     pending: list[MatchDecision] = []
     completed_count = 0
+    live_match = destination.platform_name in LIVE_MATCH_DESTINATIONS
+    fresh_search_budget = (
+        FreshSearchBudget(LIVE_MATCH_FRESH_SEARCH_BUDGET) if live_match else None
+    )
+    max_queries_per_track = (
+        LIVE_MATCH_MAX_QUERIES_PER_TRACK
+        if live_match
+        else DEFAULT_MAX_QUERIES_PER_TRACK
+    )
     report_progress(progress_reporter, phase="match", current=0, total=total)
     logger.info(
         "incremental playlist matching started",
@@ -623,6 +640,10 @@ def _match_playlist_incrementally(
         destination_platform=destination.platform_name,
         track_count=total,
         persisted_decision_count=len(persisted_source_ids),
+        fresh_search_budget=(
+            fresh_search_budget.limit if fresh_search_budget is not None else None
+        ),
+        max_queries_per_track=max_queries_per_track,
     )
     for index, track in enumerate(playlist.tracks, start=1):
         source_track_id = str(track.internal_id)
@@ -646,8 +667,19 @@ def _match_playlist_incrementally(
                 )
                 continue
         try:
-            decision = match_track(track, destination, search_cache=repository)
-        except (CircuitBreakerOpen, RateLimitExceeded, RetryBudgetExceeded) as exc:
+            decision = match_track(
+                track,
+                destination,
+                search_cache=repository,
+                fresh_search_budget=fresh_search_budget,
+                max_queries_per_track=max_queries_per_track,
+            )
+        except (
+            CircuitBreakerOpen,
+            FreshSearchBudgetExceeded,
+            RateLimitExceeded,
+            RetryBudgetExceeded,
+        ) as exc:
             if pending:
                 repository.save_match_decisions(transfer_run_id, pending)
                 completed_count += len(pending)
@@ -689,7 +721,10 @@ def _match_playlist_incrementally(
 
 
 def _match_pause_from_exception(
-    exc: CircuitBreakerOpen | RateLimitExceeded | RetryBudgetExceeded,
+    exc: CircuitBreakerOpen
+    | FreshSearchBudgetExceeded
+    | RateLimitExceeded
+    | RetryBudgetExceeded,
     *,
     transfer_run_id: str,
     destination_platform: str,
@@ -699,6 +734,8 @@ def _match_pause_from_exception(
     retry_after = getattr(exc, "retry_after_seconds", None)
     if isinstance(exc, CircuitBreakerOpen):
         reason = "destination search circuit breaker is open"
+    elif isinstance(exc, FreshSearchBudgetExceeded):
+        reason = "destination fresh search budget was exhausted"
     elif isinstance(exc, RateLimitExceeded):
         reason = "destination search rate limit was reached"
     else:
