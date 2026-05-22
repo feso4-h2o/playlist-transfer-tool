@@ -415,7 +415,6 @@ def _progress_context(logging_setup) -> AbstractContextManager[ProgressReporter 
 def _should_show_progress(logging_setup) -> bool:
     return (
         logging_setup.verbosity == 0
-        and logging_setup.log_path is None
         and sys.stdout.isatty()
         and sys.stderr.isatty()
     )
