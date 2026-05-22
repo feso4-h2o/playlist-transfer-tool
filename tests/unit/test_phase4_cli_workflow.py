@@ -17,7 +17,7 @@ from playlist_porter.persistence.exports import build_unavailable_rows
 from playlist_porter.persistence.repositories import TransferRepository
 from playlist_porter.progress import ProgressEvent
 from playlist_porter.rate_limit import AuthenticationFailure
-from playlist_porter.workflow import run_transfer
+from playlist_porter.workflow import MatchRunPaused, run_transfer
 
 
 def _write_json(path, payload) -> None:
@@ -958,7 +958,7 @@ def test_match_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) 
     assert [event.phase for event in events].count("match") == 5
 
 
-def test_match_hides_progress_when_console_logging_is_enabled(tmp_path, monkeypatch) -> None:
+def test_match_hides_progress_when_logging_is_enabled(tmp_path, monkeypatch) -> None:
     config_path, _, _, _ = _phase4_fixture(tmp_path)
 
     def fail_progress():
@@ -969,25 +969,7 @@ def test_match_hides_progress_when_console_logging_is_enabled(tmp_path, monkeypa
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
 
     assert main(["match", "--config", str(config_path), "-v"]) == 0
-
-
-def test_match_uses_progress_when_debug_log_is_enabled(tmp_path, monkeypatch) -> None:
-    config_path, _, _, _ = _phase4_fixture(tmp_path)
-    events = []
-
-    class FakeProgress:
-        def __enter__(self):
-            return events.append
-
-        def __exit__(self, exc_type, exc, traceback):
-            del exc_type, exc, traceback
-
-    monkeypatch.setattr("playlist_porter.cli._RichProgressReporter", FakeProgress)
-    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
-
     assert main(["match", "--config", str(config_path), "-l"]) == 0
-    assert [event.phase for event in events].count("match") == 5
 
 
 def test_write_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) -> None:
@@ -1074,6 +1056,41 @@ def test_progress_description_uses_phase_and_song_label() -> None:
         _progress_description(ProgressEvent(phase="write", current=1, total=2, label="Beta"))
         == "Writing tracks: Beta"
     )
+
+
+def test_match_command_persists_run_id_when_matching_pauses(
+    tmp_path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path, _, _, _ = _config_file(
+        tmp_path,
+        playlist_tracks=[{"id": "source-1", "title": "Alpha", "artists": ["Artist"]}],
+        catalog_tracks=[],
+    )
+
+    def pause_transfer(*args, **kwargs):
+        del args, kwargs
+        raise MatchRunPaused(
+            transfer_run_id="paused-run-id",
+            destination_platform="spotify",
+            completed_count=12,
+            total_count=100,
+            reason="destination search retry budget was exhausted",
+            retry_after_seconds=3600,
+        )
+
+    monkeypatch.setattr("playlist_porter.cli.run_transfer", pause_transfer)
+
+    exit_code = main(["match", "--config", str(config_path)])
+
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert payload["run_id"] == "paused-run-id"
+    assert "mode: match paused" in output
+    assert "matched: 12/100" in output
+    assert "retry after: 1h" in output
     assert (
         _progress_description(
             ProgressEvent(
