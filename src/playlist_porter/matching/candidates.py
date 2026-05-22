@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from time import perf_counter
-from typing import Protocol
-
 from loguru import logger
 
 from playlist_porter.diagnostics import (
@@ -24,30 +21,6 @@ from playlist_porter.platforms.base import BasePlatform
 from playlist_porter.progress import ProgressReporter, report_progress
 
 MATCH_DIAGNOSTICS = diagnostic_logger("match")
-DEFAULT_MAX_QUERIES_PER_TRACK = 4
-
-
-class DestinationSearchCache(Protocol):
-    """Repository protocol used to reuse destination search results."""
-
-    def load_cached_search_results(
-        self,
-        destination_platform: str,
-        query: str,
-        limit: int,
-        *,
-        options: dict[str, object] | None = None,
-    ) -> list[TrackCandidate] | None: ...
-
-    def save_cached_search_results(
-        self,
-        destination_platform: str,
-        query: str,
-        limit: int,
-        candidates: list[TrackCandidate],
-        *,
-        options: dict[str, object] | None = None,
-    ) -> None: ...
 
 
 def build_search_queries(track: UniversalTrack) -> tuple[str, ...]:
@@ -75,16 +48,11 @@ def generate_candidates(
     *,
     limit: int = 5,
     per_query_limit: int = 10,
-    config: ScoringConfig | None = None,
-    search_cache: DestinationSearchCache | None = None,
-    max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
 ) -> list[TrackCandidate]:
-    """Search a destination adapter in stages and de-duplicate results."""
+    """Search a destination adapter with broadened queries and de-duplicate results."""
 
     by_identity: dict[str, TrackCandidate] = {}
     queries = build_search_queries(source_track)
-    scoring_config = config or ScoringConfig()
-    query_budget = max(1, max_queries_per_track)
     logger.debug(
         "generated search queries",
         query_count=len(queries),
@@ -94,42 +62,19 @@ def generate_candidates(
         "source track search queries generated",
         source_track=track_summary(source_track),
         query_count=len(queries),
-        query_budget=query_budget,
-        budgeted_query_count=min(len(queries), query_budget),
         destination_platform=destination.platform_name,
         per_query_limit=per_query_limit,
         candidate_limit=limit,
     )
 
     search_count = 0
-    budgeted_queries = queries[:query_budget]
-    for query_index, query in enumerate(budgeted_queries, start=1):
+    for query in queries:
         search_count += 1
-        MATCH_DIAGNOSTICS.debug(
-            "destination search query starting",
-            source_track=track_summary(source_track),
-            query=query,
-            query_index=query_index,
-            query_budget=query_budget,
-            budgeted_query_count=len(budgeted_queries),
-            generated_query_count=len(queries),
-            destination_platform=destination.platform_name,
-            per_query_limit=per_query_limit,
-        )
-        query_candidates = _search_destination(
-            destination,
-            query,
-            per_query_limit,
-            search_cache=search_cache,
-        )
+        query_candidates = destination.search_tracks(query, limit=per_query_limit)
         MATCH_DIAGNOSTICS.debug(
             "destination search query completed",
             source_track=track_summary(source_track),
             query=query,
-            query_index=query_index,
-            query_budget=query_budget,
-            budgeted_query_count=len(budgeted_queries),
-            generated_query_count=len(queries),
             destination_platform=destination.platform_name,
             candidate_count=len(query_candidates),
         )
@@ -138,10 +83,6 @@ def generate_candidates(
                 "destination search candidate returned",
                 source_track=track_summary(source_track),
                 query=query,
-                query_index=query_index,
-                query_budget=query_budget,
-                budgeted_query_count=len(budgeted_queries),
-                generated_query_count=len(queries),
                 destination_platform=destination.platform_name,
                 candidate=candidate_summary(candidate),
             )
@@ -150,24 +91,16 @@ def generate_candidates(
             existing = by_identity.get(identity)
             if existing is None or candidate.score > existing.score:
                 by_identity[identity] = candidate
-        ranked_so_far = _rank_candidates(by_identity, limit=limit)
-        interim_decision = decide_match(source_track, ranked_so_far, config=scoring_config)
-        if _should_stop_staged_search(source_track, interim_decision.status.value):
-            MATCH_DIAGNOSTICS.debug(
-                "destination search stopped after confident staged result",
-                source_track=track_summary(source_track),
-                query=query,
-                query_index=query_index,
-                query_budget=query_budget,
-                budgeted_query_count=len(budgeted_queries),
-                generated_query_count=len(queries),
-                destination_platform=destination.platform_name,
-                search_count=search_count,
-                decision_status=interim_decision.status.value,
-            )
-            break
 
-    result = _rank_candidates(by_identity, limit=limit)
+    candidates = sorted(
+        by_identity.values(),
+        key=lambda candidate: (candidate.score, -candidate.rank),
+        reverse=True,
+    )
+    result = [
+        candidate.model_copy(update={"rank": rank})
+        for rank, candidate in enumerate(candidates[:limit], start=1)
+    ]
     logger.debug(
         "destination search candidates generated",
         search_count=search_count,
@@ -180,9 +113,6 @@ def generate_candidates(
         source_track=track_summary(source_track),
         destination_platform=destination.platform_name,
         search_count=search_count,
-        query_budget=query_budget,
-        budgeted_query_count=len(budgeted_queries),
-        generated_query_count=len(queries),
         unique_candidate_count=len(by_identity),
         returned_candidate_count=len(result),
     )
@@ -196,102 +126,12 @@ def generate_candidates(
     return result
 
 
-def _should_stop_staged_search(source_track: UniversalTrack, status: str) -> bool:
-    if status == "isrc_exact":
-        return True
-    if status != "metadata_high_confidence":
-        return False
-    return all(
-        title_form.full == title_form.core and not title_form.version_tags
-        for title_form in normalize_title_forms(source_track.title)
-    )
-
-
-def _search_destination(
-    destination: BasePlatform,
-    query: str,
-    limit: int,
-    *,
-    search_cache: DestinationSearchCache | None,
-) -> list[TrackCandidate]:
-    if search_cache is not None:
-        cached = search_cache.load_cached_search_results(
-            destination.platform_name,
-            query,
-            limit,
-        )
-        if cached is not None:
-            MATCH_DIAGNOSTICS.debug(
-                "destination search cache hit",
-                query=query,
-                destination_platform=destination.platform_name,
-                candidate_count=len(cached),
-            )
-            return cached
-        MATCH_DIAGNOSTICS.debug(
-            "destination search cache miss",
-            query=query,
-            destination_platform=destination.platform_name,
-            per_query_limit=limit,
-        )
-    start = perf_counter()
-    MATCH_DIAGNOSTICS.debug(
-        "destination search api call starting",
-        query=query,
-        destination_platform=destination.platform_name,
-        per_query_limit=limit,
-    )
-    candidates = destination.search_tracks(query, limit=limit)
-    elapsed_seconds = perf_counter() - start
-    MATCH_DIAGNOSTICS.debug(
-        "destination search api call finished",
-        query=query,
-        destination_platform=destination.platform_name,
-        per_query_limit=limit,
-        candidate_count=len(candidates),
-        elapsed_seconds=round(elapsed_seconds, 3),
-    )
-    if search_cache is not None:
-        search_cache.save_cached_search_results(
-            destination.platform_name,
-            query,
-            limit,
-            candidates,
-        )
-        MATCH_DIAGNOSTICS.debug(
-            "destination search cache stored",
-            query=query,
-            destination_platform=destination.platform_name,
-            per_query_limit=limit,
-            candidate_count=len(candidates),
-        )
-    return candidates
-
-
-def _rank_candidates(
-    by_identity: dict[str, TrackCandidate],
-    *,
-    limit: int,
-) -> list[TrackCandidate]:
-    candidates = sorted(
-        by_identity.values(),
-        key=lambda candidate: (candidate.score, -candidate.rank),
-        reverse=True,
-    )
-    return [
-        candidate.model_copy(update={"rank": rank})
-        for rank, candidate in enumerate(candidates[:limit], start=1)
-    ]
-
-
 def match_track(
     source_track: UniversalTrack,
     destination: BasePlatform,
     *,
     candidate_limit: int = 5,
     config: ScoringConfig | None = None,
-    search_cache: DestinationSearchCache | None = None,
-    max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
 ) -> MatchDecision:
     """Generate candidates and assign one match decision for a source track."""
 
@@ -310,14 +150,7 @@ def match_track(
             "ambiguity_delta": scoring_config.ambiguity_delta,
         },
     )
-    candidates = generate_candidates(
-        source_track,
-        destination,
-        limit=candidate_limit,
-        config=scoring_config,
-        search_cache=search_cache,
-        max_queries_per_track=max_queries_per_track,
-    )
+    candidates = generate_candidates(source_track, destination, limit=candidate_limit)
     decision = decide_match(source_track, candidates, config=scoring_config)
     source_evidence = _source_public_link_evidence(source_track)
     if source_evidence:
@@ -347,8 +180,6 @@ def match_playlist(
     candidate_limit: int = 5,
     config: ScoringConfig | None = None,
     progress_reporter: ProgressReporter | None = None,
-    search_cache: DestinationSearchCache | None = None,
-    max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
 ) -> list[MatchDecision]:
     """Match all source playlist tracks against a destination adapter."""
 
@@ -363,14 +194,7 @@ def match_playlist(
     decisions = []
     for index, track in enumerate(source_playlist.tracks, start=1):
         decisions.append(
-            match_track(
-                track,
-                destination,
-                candidate_limit=candidate_limit,
-                config=config,
-                search_cache=search_cache,
-                max_queries_per_track=max_queries_per_track,
-            )
+            match_track(track, destination, candidate_limit=candidate_limit, config=config)
         )
         report_progress(
             progress_reporter,
@@ -390,10 +214,4 @@ def match_playlist(
     return decisions
 
 
-__all__ = [
-    "DEFAULT_MAX_QUERIES_PER_TRACK",
-    "build_search_queries",
-    "generate_candidates",
-    "match_playlist",
-    "match_track",
-]
+__all__ = ["build_search_queries", "generate_candidates", "match_playlist", "match_track"]

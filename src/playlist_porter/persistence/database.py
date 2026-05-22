@@ -102,28 +102,6 @@ candidate_tracks = Table(
     ),
 )
 
-destination_search_cache = Table(
-    "destination_search_cache",
-    metadata,
-    Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("destination_platform", String(64), nullable=False),
-    Column("normalized_query", Text, nullable=False),
-    Column("result_limit", Integer, nullable=False),
-    Column("options_json", Text, nullable=False, default="{}"),
-    Column("schema_version", Integer, nullable=False, default=1),
-    Column("candidates_json", Text, nullable=False),
-    Column("created_at", String(40), nullable=False),
-    Column("updated_at", String(40), nullable=False),
-    UniqueConstraint(
-        "destination_platform",
-        "normalized_query",
-        "result_limit",
-        "options_json",
-        "schema_version",
-        name="uq_destination_search_cache_key",
-    ),
-)
-
 match_decisions = Table(
     "match_decisions",
     metadata,
@@ -257,7 +235,6 @@ __all__ = [
     "candidate_tracks",
     "create_schema",
     "create_sqlite_engine",
-    "destination_search_cache",
     "match_decisions",
     "metadata",
     "source_tracks",

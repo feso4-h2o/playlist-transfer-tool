@@ -54,7 +54,6 @@ def test_database_schema_creation(tmp_path) -> None:
         "transfer_runs",
         "source_tracks",
         "candidate_tracks",
-        "destination_search_cache",
         "match_decisions",
         "user_overrides",
         "transfer_steps",
@@ -97,27 +96,6 @@ def test_save_load_round_trip_for_tracks_candidates_and_decisions(tmp_path) -> N
     assert loaded_decisions[0].status is MatchStatus.ISRC_EXACT
     assert loaded_decisions[0].selected_candidate is not None
     assert loaded_decisions[0].selected_candidate.track.platform_track_id == "dest-1"
-
-
-def test_search_cache_can_be_reused_across_runs(tmp_path) -> None:
-    repo = _repo(tmp_path)
-    candidate = TrackCandidate(
-        track=_track("Song", track_id="dest-1", isrc="ISRC1"),
-        score=0.98,
-        rank=1,
-        query="Song Artist",
-        evidence={"source": "live-search"},
-    )
-
-    repo.save_cached_search_results("spotify", "Song Artist", 3, [candidate])
-
-    first = repo.load_cached_search_results("spotify", "song artist", 3)
-    second = repo.load_cached_search_results("spotify", "SONG ARTIST", 3)
-
-    assert first is not None
-    assert second is not None
-    assert first[0].track.platform_track_id == "dest-1"
-    assert second[0].evidence == {"source": "live-search"}
 
 
 def test_transfer_metrics_are_populated_after_mock_match_run(tmp_path) -> None:

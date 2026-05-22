@@ -122,39 +122,6 @@ def test_missing_destination_track_becomes_not_found_with_reason_code() -> None:
     assert decision.candidates == []
 
 
-def test_matching_stops_searching_after_high_confidence_result() -> None:
-    source = _track("Song", duration=180)
-    adapter = CountingMockAdapter(catalog=[_track("Song", track_id="dest-1", duration=180)])
-
-    decision = match_track(source, adapter)
-
-    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
-    assert adapter.search_queries == ["song artist"]
-
-
-def test_matching_limits_broadened_queries_when_no_candidate_is_found() -> None:
-    source = _track("Missing (Live)", "Artist", duration=180)
-    adapter = CountingMockAdapter(catalog=[])
-
-    decision = match_track(source, adapter, max_queries_per_track=2)
-
-    assert decision.status is MatchStatus.NOT_FOUND
-    assert len(adapter.search_queries) == 2
-
-
-def test_destination_search_cache_avoids_repeated_adapter_calls() -> None:
-    source = _track("Song", duration=180)
-    adapter = CountingMockAdapter(catalog=[_track("Song", track_id="dest-1", duration=180)])
-    cache = InMemorySearchCache()
-
-    first = match_track(source, adapter, search_cache=cache)
-    second = match_track(source, adapter, search_cache=cache)
-
-    assert first.status is MatchStatus.METADATA_HIGH_CONFIDENCE
-    assert second.status is MatchStatus.METADATA_HIGH_CONFIDENCE
-    assert adapter.search_queries == ["song artist"]
-
-
 def test_region_limited_candidate_becomes_not_found_with_region_reason() -> None:
     source = _track("Song", duration=180)
     adapter = MockAdapter(
@@ -448,43 +415,3 @@ def test_search_queries_include_chinese_script_forms_and_version_labels() -> Non
 
     assert any("live" in query for query in queries)
     assert any("\u7231\u6b4c" in query for query in queries)
-
-
-class CountingMockAdapter(MockAdapter):
-    def __init__(self, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self.search_queries: list[str] = []
-
-    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
-        self.search_queries.append(query)
-        return super().search_tracks(query, limit=limit)
-
-
-class InMemorySearchCache:
-    def __init__(self) -> None:
-        self.results: dict[tuple[str, str, int], list[TrackCandidate]] = {}
-
-    def load_cached_search_results(
-        self,
-        destination_platform: str,
-        query: str,
-        limit: int,
-        *,
-        options: dict[str, object] | None = None,
-    ) -> list[TrackCandidate] | None:
-        del options
-        return self.results.get((destination_platform, query, limit))
-
-    def save_cached_search_results(
-        self,
-        destination_platform: str,
-        query: str,
-        limit: int,
-        candidates: list[TrackCandidate],
-        *,
-        options: dict[str, object] | None = None,
-    ) -> None:
-        del options
-        self.results[(destination_platform, query, limit)] = [
-            candidate.model_copy(deep=True) for candidate in candidates
-        ]

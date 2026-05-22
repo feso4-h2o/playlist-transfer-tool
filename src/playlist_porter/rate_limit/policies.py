@@ -83,21 +83,6 @@ class ValidationFailure(RetryPolicyError):
 class RetryBudgetExceeded(RuntimeError):
     """Raised when a retryable operation exhausts its retry budget."""
 
-    def __init__(
-        self,
-        message: str,
-        *,
-        operation_name: str | None = None,
-        attempts: int | None = None,
-        category: RetryCategory | None = None,
-        retry_after_seconds: float | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.operation_name = operation_name
-        self.attempts = attempts
-        self.category = category
-        self.retry_after_seconds = retry_after_seconds
-
 
 class CircuitBreakerOpen(RuntimeError):
     """Raised when repeated QQ Music failures should pause transfer work."""
@@ -285,11 +270,7 @@ class SpotifyRateLimitPolicy:
                             attempts=attempt,
                             last_error=exc,
                         )
-                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s",
-                        operation_name=operation_name,
-                        attempts=attempt,
-                        category=exc.category,
-                        retry_after_seconds=exc.retry_after_seconds,
+                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s"
                     ) from exc
                 if attempt >= self.backoff.max_attempts:
                     logger.warning(
@@ -304,11 +285,7 @@ class SpotifyRateLimitPolicy:
                             operation_name,
                             attempts=self.backoff.max_attempts,
                             last_error=exc,
-                        ),
-                        operation_name=operation_name,
-                        attempts=self.backoff.max_attempts,
-                        category=exc.category,
-                        retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+                        )
                     ) from exc
                 delay = self._delay_for(exc, retry_index=attempt)
                 logger.warning(
@@ -426,11 +403,7 @@ class QQMusicRateLimitPolicy:
                             attempts=attempt,
                             last_error=exc,
                         )
-                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s",
-                        operation_name=operation_name,
-                        attempts=attempt,
-                        category=exc.category,
-                        retry_after_seconds=exc.retry_after_seconds,
+                        + f"; retry after exceeds max retry delay: {self.backoff.max_seconds:g}s"
                     ) from exc
                 if attempt >= self.backoff.max_attempts:
                     logger.warning(
@@ -445,11 +418,7 @@ class QQMusicRateLimitPolicy:
                             operation_name,
                             attempts=self.backoff.max_attempts,
                             last_error=exc,
-                        ),
-                        operation_name=operation_name,
-                        attempts=self.backoff.max_attempts,
-                        category=exc.category,
-                        retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+                        )
                     ) from exc
                 delay = self._full_jitter_delay(retry_index=attempt)
                 logger.warning(

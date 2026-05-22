@@ -12,9 +12,8 @@ from playlist_porter.platforms.mock import MOCK_LIKED_SONGS_TARGET_ID, MockAdapt
 from playlist_porter.platforms.qqmusic import QQMusicAdapter, QQMusicConfig
 from playlist_porter.platforms.spotify import SpotifyAdapter
 from playlist_porter.progress import ProgressEvent
-from playlist_porter.rate_limit import RetryBudgetExceeded, ValidationFailure
+from playlist_porter.rate_limit import ValidationFailure
 from playlist_porter.workflow import (
-    MatchRunPaused,
     PreflightError,
     execute_transfer_run,
     execute_transfer_run_with_adapter,
@@ -794,48 +793,6 @@ def test_phase8_partial_write_failure_records_success_before_resume(tmp_path) ->
     assert repo.load_metrics(run_id).write_success_count == 2
 
 
-def test_match_pause_persists_completed_batch_and_resume_skips_it(tmp_path) -> None:
-    database_path = tmp_path / "transfer.sqlite"
-    first_destination = PausingSearchDestinationAdapter(pause_on_query="beta")
-
-    with pytest.raises(MatchRunPaused) as exc_info:
-        run_transfer_with_adapters(
-            ThreeTrackSourceAdapter(),
-            first_destination,
-            source_playlist_id="source-playlist",
-            dry_run=True,
-            database_path=database_path,
-            output_dir=tmp_path / "reports",
-        )
-
-    pause = exc_info.value
-    repo = TransferRepository(database_path)
-    decisions_after_pause = repo.load_match_decisions(pause.transfer_run_id)
-    assert pause.completed_count == 1
-    assert [decision.source_track.platform_track_id for decision in decisions_after_pause] == [
-        "source-1"
-    ]
-
-    second_destination = PausingSearchDestinationAdapter(pause_on_query=None)
-    resumed = run_transfer_with_adapters(
-        ThreeTrackSourceAdapter(),
-        second_destination,
-        source_playlist_id="source-playlist",
-        dry_run=True,
-        database_path=database_path,
-        output_dir=tmp_path / "reports",
-    )
-
-    decisions_after_resume = repo.load_match_decisions(resumed.transfer_run_id)
-    assert resumed.transfer_run_id == pause.transfer_run_id
-    assert [decision.source_track.platform_track_id for decision in decisions_after_resume] == [
-        "source-1",
-        "source-2",
-        "source-3",
-    ]
-    assert not any("alpha" in query for query in second_destination.search_queries)
-
-
 def test_phase8_write_resume_keeps_persisted_candidate_after_search_drift(tmp_path) -> None:
     database_path = tmp_path / "transfer.sqlite"
     destination = FlakyDestinationAdapter(fail_after_successes=1)
@@ -1204,59 +1161,6 @@ class TwoTrackSourceAdapter(BasePlatform):
         del playlist_id, track_ids
 
 
-class ThreeTrackSourceAdapter(BasePlatform):
-    platform_name = "static-source"
-    capabilities = PlatformCapabilities(supports_read=True)
-
-    def authenticate(self) -> None:
-        return None
-
-    def get_playlist(self, playlist_id_or_url: str) -> Playlist:
-        assert playlist_id_or_url == "source-playlist"
-        return Playlist(
-            name="Source",
-            platform="static-source",
-            platform_playlist_id="source-playlist",
-            tracks=[
-                UniversalTrack(
-                    internal_id=UUID("00000000-0000-0000-0000-000000000001"),
-                    title="Alpha",
-                    artists=["Artist"],
-                    platform="static-source",
-                    platform_track_id="source-1",
-                    duration_seconds=180,
-                ),
-                UniversalTrack(
-                    internal_id=UUID("00000000-0000-0000-0000-000000000002"),
-                    title="Beta",
-                    artists=["Artist"],
-                    platform="static-source",
-                    platform_track_id="source-2",
-                    duration_seconds=180,
-                ),
-                UniversalTrack(
-                    internal_id=UUID("00000000-0000-0000-0000-000000000003"),
-                    title="Gamma",
-                    artists=["Artist"],
-                    platform="static-source",
-                    platform_track_id="source-3",
-                    duration_seconds=180,
-                ),
-            ],
-        )
-
-    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
-        del query, limit
-        return []
-
-    def create_playlist(self, name: str, description: str | None = None) -> str:
-        del name, description
-        return "unused"
-
-    def add_tracks(self, playlist_id: str, track_ids: list[str]) -> None:
-        del playlist_id, track_ids
-
-
 class FlakyDestinationAdapter(BasePlatform):
     platform_name = "flaky"
     capabilities = PlatformCapabilities(
@@ -1311,34 +1215,6 @@ class FlakyDestinationAdapter(BasePlatform):
         ):
             raise RuntimeError("simulated write failure")
         self.added_track_ids.extend(track_ids)
-
-
-class PausingSearchDestinationAdapter(FlakyDestinationAdapter):
-    platform_name = "pausing-search"
-
-    def __init__(self, *, pause_on_query: str | None) -> None:
-        super().__init__(fail_after_successes=None)
-        self.pause_on_query = pause_on_query
-        self.search_queries: list[str] = []
-
-    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
-        self.search_queries.append(query)
-        if self.pause_on_query is not None and self.pause_on_query in query:
-            raise RetryBudgetExceeded(
-                "pausing-search track search exhausted retry budget",
-                operation_name="pausing-search track search",
-                attempts=1,
-                retry_after_seconds=86400,
-            )
-        title = query.split(" ", 1)[0].title()
-        track = UniversalTrack(
-            title=title,
-            artists=["Artist"],
-            platform=self.platform_name,
-            platform_track_id=f"dest-{title.casefold()}",
-            duration_seconds=180,
-        )
-        return [TrackCandidate(track=track, score=1.0, rank=1, query=query)]
 
 
 class ReadableDestinationAdapter(FlakyDestinationAdapter):
