@@ -44,7 +44,12 @@ from playlist_porter.platforms.mock import MockAdapter
 from playlist_porter.platforms.qqmusic import QQMusicAdapter, QQMusicConfig
 from playlist_porter.platforms.spotify import SpotifyAdapter
 from playlist_porter.progress import ProgressReporter, report_progress
-from playlist_porter.rate_limit import CircuitBreakerOpen, RateLimitExceeded, RetryBudgetExceeded
+from playlist_porter.rate_limit import (
+    CircuitBreakerOpen,
+    RateLimitExceeded,
+    RetryBudgetExceeded,
+    TemporaryServerCircuitOpen,
+)
 
 WRITABLE_AUTO_STATUSES = {
     MatchStatus.ISRC_EXACT,
@@ -666,6 +671,13 @@ def _match_playlist_incrementally(
                     destination_platform=destination.platform_name,
                 )
                 continue
+        report_progress(
+            progress_reporter,
+            phase="match",
+            current=index - 1,
+            total=total,
+            label=track.title,
+        )
         try:
             decision = match_track(
                 track,
@@ -679,6 +691,7 @@ def _match_playlist_incrementally(
             FreshSearchBudgetExceeded,
             RateLimitExceeded,
             RetryBudgetExceeded,
+            TemporaryServerCircuitOpen,
         ) as exc:
             if pending:
                 repository.save_match_decisions(transfer_run_id, pending)
@@ -703,7 +716,7 @@ def _match_playlist_incrementally(
             phase="match",
             current=index,
             total=total,
-            label=track.title,
+            label=None,
         )
     if pending:
         repository.save_match_decisions(transfer_run_id, pending)
@@ -724,7 +737,8 @@ def _match_pause_from_exception(
     exc: CircuitBreakerOpen
     | FreshSearchBudgetExceeded
     | RateLimitExceeded
-    | RetryBudgetExceeded,
+    | RetryBudgetExceeded
+    | TemporaryServerCircuitOpen,
     *,
     transfer_run_id: str,
     destination_platform: str,
@@ -734,6 +748,8 @@ def _match_pause_from_exception(
     retry_after = getattr(exc, "retry_after_seconds", None)
     if isinstance(exc, CircuitBreakerOpen):
         reason = "destination search circuit breaker is open"
+    elif isinstance(exc, TemporaryServerCircuitOpen):
+        reason = "destination search temporary server failures reached pause threshold"
     elif isinstance(exc, FreshSearchBudgetExceeded):
         reason = "destination fresh search budget was exhausted"
     elif isinstance(exc, RateLimitExceeded):

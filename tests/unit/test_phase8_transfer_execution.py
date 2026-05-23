@@ -12,7 +12,11 @@ from playlist_porter.platforms.mock import MOCK_LIKED_SONGS_TARGET_ID, MockAdapt
 from playlist_porter.platforms.qqmusic import QQMusicAdapter, QQMusicConfig
 from playlist_porter.platforms.spotify import SpotifyAdapter
 from playlist_porter.progress import ProgressEvent
-from playlist_porter.rate_limit import RetryBudgetExceeded, ValidationFailure
+from playlist_porter.rate_limit import (
+    RetryBudgetExceeded,
+    TemporaryServerCircuitOpen,
+    ValidationFailure,
+)
 from playlist_porter.workflow import (
     MatchRunPaused,
     PreflightError,
@@ -797,6 +801,7 @@ def test_phase8_partial_write_failure_records_success_before_resume(tmp_path) ->
 def test_match_pause_persists_completed_batch_and_resume_skips_it(tmp_path) -> None:
     database_path = tmp_path / "transfer.sqlite"
     first_destination = PausingSearchDestinationAdapter(pause_on_query="beta")
+    events: list[ProgressEvent] = []
 
     with pytest.raises(MatchRunPaused) as exc_info:
         run_transfer_with_adapters(
@@ -806,6 +811,7 @@ def test_match_pause_persists_completed_batch_and_resume_skips_it(tmp_path) -> N
             dry_run=True,
             database_path=database_path,
             output_dir=tmp_path / "reports",
+            progress_reporter=events.append,
         )
 
     pause = exc_info.value
@@ -815,6 +821,8 @@ def test_match_pause_persists_completed_batch_and_resume_skips_it(tmp_path) -> N
     assert [decision.source_track.platform_track_id for decision in decisions_after_pause] == [
         "source-1"
     ]
+    assert events[-1].phase == "match"
+    assert events[-1].label == "Beta"
 
     second_destination = PausingSearchDestinationAdapter(pause_on_query=None)
     resumed = run_transfer_with_adapters(
@@ -834,6 +842,31 @@ def test_match_pause_persists_completed_batch_and_resume_skips_it(tmp_path) -> N
         "source-3",
     ]
     assert not any("alpha" in query for query in second_destination.search_queries)
+
+
+def test_spotify_temporary_server_pause_persists_completed_batch(tmp_path) -> None:
+    database_path = tmp_path / "transfer.sqlite"
+    destination = ServerErrorPausingDestinationAdapter()
+
+    with pytest.raises(MatchRunPaused) as exc_info:
+        run_transfer_with_adapters(
+            ThreeTrackSourceAdapter(),
+            destination,
+            source_playlist_id="source-playlist",
+            dry_run=True,
+            database_path=database_path,
+            output_dir=tmp_path / "reports",
+        )
+
+    pause = exc_info.value
+    repo = TransferRepository(database_path)
+    decisions_after_pause = repo.load_match_decisions(pause.transfer_run_id)
+    assert pause.completed_count == 1
+    assert pause.retry_after_seconds == 900
+    assert "temporary server failures" in pause.reason
+    assert [decision.source_track.platform_track_id for decision in decisions_after_pause] == [
+        "source-1"
+    ]
 
 
 def test_live_match_pauses_before_exceeding_fresh_search_budget_and_resumes(
@@ -939,8 +972,10 @@ def test_phase8_emits_match_progress_events(tmp_path) -> None:
         if event.phase == "match"
     ] == [
         ("match", 0, 2, None),
-        ("match", 1, 2, "Alpha"),
-        ("match", 2, 2, "Beta"),
+        ("match", 0, 2, "Alpha"),
+        ("match", 1, 2, None),
+        ("match", 1, 2, "Beta"),
+        ("match", 2, 2, None),
     ]
 
 
@@ -1470,6 +1505,23 @@ class PausingSearchDestinationAdapter(FlakyDestinationAdapter):
             duration_seconds=180,
         )
         return [TrackCandidate(track=track, score=1.0, rank=1, query=query)]
+
+
+class ServerErrorPausingDestinationAdapter(PausingSearchDestinationAdapter):
+    platform_name = "spotify"
+
+    def __init__(self) -> None:
+        super().__init__(pause_on_query=None)
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
+        if "beta" in query:
+            raise TemporaryServerCircuitOpen(
+                "spotify search temporary server errors reached pause threshold",
+                operation_name="spotify track search",
+                failure_count=5,
+                retry_after_seconds=900,
+            )
+        return super().search_tracks(query, limit=limit)
 
 
 class LiveSearchDestinationAdapter(FlakyDestinationAdapter):
