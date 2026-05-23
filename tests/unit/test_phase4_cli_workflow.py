@@ -848,6 +848,67 @@ def test_match_allows_mock_liked_songs_without_destination_playlist_id(tmp_path)
     assert database_path.exists() is True
 
 
+def test_match_pause_recommends_24h_wait_for_spotify_rate_limit(
+    tmp_path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
+
+    def pause_match(*args, **kwargs):
+        del args, kwargs
+        raise MatchRunPaused(
+            transfer_run_id="run-1",
+            destination_platform="spotify",
+            completed_count=1111,
+            total_count=2222,
+            reason="destination search rate limit was reached: retry after: 73761s",
+            retry_after_seconds=73761,
+        )
+
+    monkeypatch.setattr("playlist_porter.cli.run_transfer", pause_match)
+
+    exit_code = main(["match", "--config", str(config_path)])
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "retry after: 20h 29m 21s" in captured.out
+    assert (
+        f"resume later to match the rest of the playlist with: "
+        f"playlist-porter match --config {config_path}"
+    ) in captured.out
+    assert "wait 24h before resuming" in captured.out
+
+
+def test_match_pause_for_temporary_server_omits_24h_rate_limit_advice(
+    tmp_path,
+    monkeypatch,
+    capsys,
+) -> None:
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
+
+    def pause_match(*args, **kwargs):
+        del args, kwargs
+        raise MatchRunPaused(
+            transfer_run_id="run-1",
+            destination_platform="spotify",
+            completed_count=752,
+            total_count=2222,
+            reason="destination search temporary server failures reached pause threshold",
+            retry_after_seconds=900,
+        )
+
+    monkeypatch.setattr("playlist_porter.cli.run_transfer", pause_match)
+
+    exit_code = main(["match", "--config", str(config_path)])
+
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "retry after: 15m" in captured.out
+    assert "resume later to match the rest of the playlist" in captured.out
+    assert "wait 24h before resuming" not in captured.out
+
+
 def test_export_reports_include_expected_columns_and_region_reason(tmp_path) -> None:
     config_path, database_path, _, reports_path = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
@@ -955,7 +1016,7 @@ def test_match_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) 
     exit_code = main(["match", "--config", str(config_path)])
 
     assert exit_code == 0
-    assert [event.phase for event in events].count("match") == 5
+    assert [event.phase for event in events].count("match") == 9
 
 
 def test_match_hides_progress_when_console_logging_is_enabled(tmp_path, monkeypatch) -> None:
@@ -987,7 +1048,7 @@ def test_match_uses_progress_when_debug_log_is_enabled(tmp_path, monkeypatch) ->
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
 
     assert main(["match", "--config", str(config_path), "-l"]) == 0
-    assert [event.phase for event in events].count("match") == 5
+    assert [event.phase for event in events].count("match") == 9
 
 
 def test_write_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) -> None:

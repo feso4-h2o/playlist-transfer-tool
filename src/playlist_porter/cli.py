@@ -183,7 +183,15 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"reason: {exc.reason}")
             if exc.retry_after_seconds is not None:
                 print(f"retry after: {_format_seconds(exc.retry_after_seconds)}")
-            print(f"resume later with: playlist-porter match --config {args.config}")
+            print(
+                "resume later to match the rest of the playlist with: "
+                f"playlist-porter match --config {args.config}"
+            )
+            if _should_recommend_24h_wait(exc):
+                print(
+                    "recommendation: wait 24h before resuming to reduce the "
+                    "chance of another Spotify rate limit"
+                )
             return 1
         update_config_run_id(args.config, result.transfer_run_id)
         logger.info(
@@ -465,6 +473,18 @@ def _format_seconds(seconds: float) -> str:
     if seconds_part or not parts:
         parts.append(f"{seconds_part}s")
     return " ".join(parts)
+
+
+def _should_recommend_24h_wait(exc: MatchRunPaused) -> bool:
+    if exc.destination_platform != "spotify":
+        return False
+    reason = exc.reason.casefold()
+    if "temporary server" in reason:
+        return False
+    return any(
+        token in reason
+        for token in ("rate limit", "retry after", "retry-after", "cooldown")
+    )
 
 
 def _resolve_platform(value: str | None, *, setting: str):
