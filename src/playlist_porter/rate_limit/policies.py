@@ -114,6 +114,23 @@ class CircuitBreakerOpen(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class TemporaryServerCircuitOpen(RuntimeError):
+    """Raised when repeated provider 5xx failures should pause transfer work."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation_name: str,
+        failure_count: int,
+        retry_after_seconds: float,
+    ) -> None:
+        super().__init__(message)
+        self.operation_name = operation_name
+        self.failure_count = failure_count
+        self.retry_after_seconds = retry_after_seconds
+
+
 @contextmanager
 def rate_limit_context(**metadata: Any):
     """Bind request metadata for retry/pacing diagnostics inside the current call."""
@@ -284,14 +301,29 @@ class SpotifyRateLimitPolicy:
         limiter: RollingWindowLimiter | None = None,
         search_pacer: AdaptiveRequestPacer | None = None,
         backoff: BackoffConfig | None = None,
+        search_server_error_threshold: int = 5,
+        search_server_error_window_seconds: float = 600.0,
+        search_server_error_cooldown_seconds: float = 900.0,
+        clock: Clock = time.monotonic,
         sleep: Sleeper = time.sleep,
         random: RandomSource = random_module.random,
     ) -> None:
+        if search_server_error_threshold < 1:
+            raise ValueError("search_server_error_threshold must be at least 1")
+        if search_server_error_window_seconds <= 0:
+            raise ValueError("search_server_error_window_seconds must be positive")
+        if search_server_error_cooldown_seconds < 0:
+            raise ValueError("search_server_error_cooldown_seconds must be non-negative")
         self.limiter = limiter
         self.search_pacer = search_pacer
         self.backoff = backoff or BackoffConfig(max_attempts=4, max_seconds=30.0)
+        self.search_server_error_threshold = search_server_error_threshold
+        self.search_server_error_window_seconds = search_server_error_window_seconds
+        self.search_server_error_cooldown_seconds = search_server_error_cooldown_seconds
+        self.clock = clock
         self.sleep = sleep
         self.random = random
+        self._search_server_error_times: list[float] = []
 
     def execute(
         self,
@@ -318,6 +350,8 @@ class SpotifyRateLimitPolicy:
                         error=exc,
                     )
                     raise
+                if request_kind == "search" and isinstance(exc, TemporaryServerError):
+                    self._record_spotify_search_server_error(operation_name)
                 if request_kind == "search" and isinstance(exc, RateLimitExceeded):
                     self._log_spotify_search_throttle(
                         operation_name,
@@ -429,6 +463,38 @@ class SpotifyRateLimitPolicy:
                 else None
             ),
             **current_rate_limit_context(),
+        )
+
+    def _record_spotify_search_server_error(self, operation_name: str) -> None:
+        now = self.clock()
+        cutoff = now - self.search_server_error_window_seconds
+        self._search_server_error_times = [
+            timestamp
+            for timestamp in self._search_server_error_times
+            if timestamp > cutoff
+        ]
+        self._search_server_error_times.append(now)
+        failure_count = len(self._search_server_error_times)
+        logger.warning(
+            "spotify search temporary server error recorded",
+            operation=operation_name,
+            failure_count=failure_count,
+            failure_threshold=self.search_server_error_threshold,
+            window_seconds=self.search_server_error_window_seconds,
+            retry_after_seconds=self.search_server_error_cooldown_seconds,
+            **current_rate_limit_context(),
+        )
+        if failure_count < self.search_server_error_threshold:
+            return
+        raise TemporaryServerCircuitOpen(
+            (
+                "spotify search temporary server errors reached pause threshold: "
+                f"{failure_count}/{self.search_server_error_threshold} failures in "
+                f"{self.search_server_error_window_seconds:g}s"
+            ),
+            operation_name=operation_name,
+            failure_count=failure_count,
+            retry_after_seconds=self.search_server_error_cooldown_seconds,
         )
 
     def _delay_for(self, exc: RetryPolicyError, *, retry_index: int) -> float:
@@ -666,6 +732,7 @@ __all__ = [
     "SpotifyRequestKind",
     "SpotifyRateLimitPolicy",
     "TemporaryServerError",
+    "TemporaryServerCircuitOpen",
     "TransientNetworkError",
     "ValidationFailure",
     "current_rate_limit_context",

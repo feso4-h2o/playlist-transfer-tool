@@ -11,6 +11,7 @@ from playlist_porter.rate_limit import (
     RetryBudgetExceeded,
     RollingWindowLimiter,
     SpotifyRateLimitPolicy,
+    TemporaryServerCircuitOpen,
     TemporaryServerError,
     TransientNetworkError,
 )
@@ -161,6 +162,72 @@ def test_spotify_exponential_fallback_is_capped() -> None:
 
     assert policy.execute("spotify playlist fetch", operation) == "ok"
     assert clock.sleeps == [2, 5, 5]
+
+
+def test_spotify_search_temporary_server_errors_below_window_retry_normally() -> None:
+    clock = FakeClock()
+    first_calls = 0
+    second_calls = 0
+    policy = SpotifyRateLimitPolicy(
+        backoff=BackoffConfig(max_attempts=2, initial_seconds=1, max_seconds=10),
+        search_server_error_threshold=2,
+        search_server_error_window_seconds=10,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        random=lambda: 0.0,
+    )
+
+    def first_operation() -> str:
+        nonlocal first_calls
+        first_calls += 1
+        if first_calls == 1:
+            raise TemporaryServerError("spotify 502")
+        return "first"
+
+    def second_operation() -> str:
+        nonlocal second_calls
+        second_calls += 1
+        if second_calls == 1:
+            raise TemporaryServerError("spotify 502")
+        return "second"
+
+    assert policy.execute("spotify track search", first_operation, request_kind="search") == "first"
+    clock.now = 12
+    assert (
+        policy.execute("spotify track search", second_operation, request_kind="search")
+        == "second"
+    )
+    assert first_calls == 2
+    assert second_calls == 2
+    assert clock.sleeps == [1, 1]
+
+
+def test_spotify_search_temporary_server_error_cluster_pauses() -> None:
+    clock = FakeClock()
+    calls = 0
+    policy = SpotifyRateLimitPolicy(
+        backoff=BackoffConfig(max_attempts=10, initial_seconds=0, max_seconds=0),
+        search_server_error_threshold=5,
+        search_server_error_window_seconds=600,
+        search_server_error_cooldown_seconds=900,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        random=lambda: 0.0,
+    )
+
+    def operation() -> str:
+        nonlocal calls
+        calls += 1
+        raise TemporaryServerError("spotify 502")
+
+    with pytest.raises(TemporaryServerCircuitOpen) as exc_info:
+        policy.execute("spotify track search", operation, request_kind="search")
+
+    assert calls == 5
+    assert exc_info.value.operation_name == "spotify track search"
+    assert exc_info.value.failure_count == 5
+    assert exc_info.value.retry_after_seconds == 900
+    assert "temporary server errors reached pause threshold" in str(exc_info.value)
 
 
 def test_spotify_rolling_window_limiter_waits_for_capacity() -> None:
