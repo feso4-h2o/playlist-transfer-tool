@@ -334,7 +334,11 @@ class SpotifyRateLimitPolicy:
     ) -> T:
         """Run an adapter operation under Spotify retry behavior."""
 
-        for attempt in range(1, self.backoff.max_attempts + 1):
+        max_attempts = self.backoff.max_attempts
+        if request_kind == "search":
+            max_attempts = max(max_attempts, self.search_server_error_threshold)
+
+        for attempt in range(1, max_attempts + 1):
             if self.limiter is not None:
                 self.limiter.wait_for_slot()
             if request_kind == "search" and self.search_pacer is not None:
@@ -393,7 +397,11 @@ class SpotifyRateLimitPolicy:
                         category=exc.category,
                         retry_after_seconds=exc.retry_after_seconds,
                     ) from exc
-                if attempt >= self.backoff.max_attempts:
+                if attempt >= self.backoff.max_attempts and not (
+                    request_kind == "search"
+                    and isinstance(exc, TemporaryServerError)
+                    and attempt < self.search_server_error_threshold
+                ):
                     logger.warning(
                         "spotify retry budget exhausted",
                         operation=operation_name,

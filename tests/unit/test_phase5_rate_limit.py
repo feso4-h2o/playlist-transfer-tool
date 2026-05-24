@@ -206,10 +206,6 @@ def test_spotify_search_temporary_server_error_cluster_pauses() -> None:
     clock = FakeClock()
     calls = 0
     policy = SpotifyRateLimitPolicy(
-        backoff=BackoffConfig(max_attempts=10, initial_seconds=0, max_seconds=0),
-        search_server_error_threshold=5,
-        search_server_error_window_seconds=600,
-        search_server_error_cooldown_seconds=900,
         clock=clock.monotonic,
         sleep=clock.sleep,
         random=lambda: 0.0,
@@ -224,6 +220,7 @@ def test_spotify_search_temporary_server_error_cluster_pauses() -> None:
         policy.execute("spotify track search", operation, request_kind="search")
 
     assert calls == 5
+    assert clock.sleeps == [1, 2, 4, 8]
     assert exc_info.value.operation_name == "spotify track search"
     assert exc_info.value.failure_count == 5
     assert exc_info.value.retry_after_seconds == 900
