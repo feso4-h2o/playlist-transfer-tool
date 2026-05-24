@@ -14,6 +14,7 @@ from playlist_porter.rate_limit import (
     TemporaryServerCircuitOpen,
     TemporaryServerError,
     TransientNetworkError,
+    rate_limit_context,
 )
 
 
@@ -28,6 +29,24 @@ class FakeClock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
+
+
+class RecordingLogger:
+    def __init__(self) -> None:
+        self.records: list[tuple[str, dict[str, object]]] = []
+
+    def warning(self, message: str, **kwargs: object) -> None:
+        self.records.append((message, kwargs))
+
+    def error(self, message: str, **kwargs: object) -> None:
+        self.records.append((message, kwargs))
+
+
+def _record_with_message(
+    records: list[tuple[str, dict[str, object]]],
+    message: str,
+) -> dict[str, object]:
+    return next(fields for record_message, fields in records if record_message == message)
 
 
 def test_spotify_retry_after_is_honored_before_exponential_fallback() -> None:
@@ -315,3 +334,118 @@ def test_qq_retry_budget_exhaustion_preserves_capped_full_jitter() -> None:
         policy.execute("qqmusic write", lambda: (_ for _ in ()).throw(RateLimitExceeded()))
 
     assert clock.sleeps == [1, 2.5]
+
+
+def test_qqmusic_search_throttle_log_includes_query_context(monkeypatch) -> None:
+    logger = RecordingLogger()
+    monkeypatch.setattr("playlist_porter.rate_limit.policies.logger", logger)
+    clock = FakeClock()
+    calls = 0
+    policy = QQMusicRateLimitPolicy(
+        pacer=RequestPacer(read_interval_seconds=0, write_interval_seconds=0),
+        backoff=BackoffConfig(max_attempts=2, initial_seconds=1, max_seconds=10),
+        circuit_breaker_threshold=5,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        random=lambda: 0.0,
+    )
+
+    def operation() -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RateLimitExceeded("qqmusic 429", retry_after_seconds=3)
+        return "ok"
+
+    with rate_limit_context(
+        destination_platform="qqmusic",
+        query="song artist",
+        query_index=1,
+        query_budget=1,
+        generated_query_count=4,
+        per_query_limit=10,
+    ):
+        assert policy.execute("qqmusic track search", operation) == "ok"
+
+    fields = _record_with_message(logger.records, "qqmusic search throttled")
+    assert fields["operation"] == "qqmusic track search"
+    assert fields["attempt"] == 1
+    assert fields["retry_after_seconds"] == 3
+    assert fields["action"] == "retry_with_budget"
+    assert fields["consecutive_failures"] == 1
+    assert fields["circuit_breaker_threshold"] == 5
+    assert fields["destination_platform"] == "qqmusic"
+    assert fields["query"] == "song artist"
+    assert fields["query_index"] == 1
+    assert fields["query_budget"] == 1
+    assert fields["generated_query_count"] == 4
+    assert fields["per_query_limit"] == 10
+
+
+def test_qqmusic_search_long_retry_after_logs_pause_action(monkeypatch) -> None:
+    logger = RecordingLogger()
+    monkeypatch.setattr("playlist_porter.rate_limit.policies.logger", logger)
+    clock = FakeClock()
+    policy = QQMusicRateLimitPolicy(
+        pacer=RequestPacer(read_interval_seconds=0, write_interval_seconds=0),
+        backoff=BackoffConfig(max_attempts=4, initial_seconds=1, max_seconds=30),
+        circuit_breaker_threshold=5,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        random=lambda: 0.0,
+    )
+
+    with pytest.raises(RetryBudgetExceeded):
+        with rate_limit_context(destination_platform="qqmusic", query="song artist"):
+            policy.execute(
+                "qqmusic track search",
+                lambda: (_ for _ in ()).throw(
+                    RateLimitExceeded("qqmusic 429", retry_after_seconds=120)
+                ),
+            )
+
+    fields = _record_with_message(logger.records, "qqmusic search throttled")
+    assert fields["action"] == "pause_for_resume"
+    assert fields["retry_after_seconds"] == 120
+    assert fields["query"] == "song artist"
+    assert clock.sleeps == []
+
+
+def test_qqmusic_search_circuit_logs_context_and_failure_count(monkeypatch) -> None:
+    logger = RecordingLogger()
+    monkeypatch.setattr("playlist_porter.rate_limit.policies.logger", logger)
+    clock = FakeClock()
+    calls = 0
+    policy = QQMusicRateLimitPolicy(
+        pacer=RequestPacer(read_interval_seconds=0, write_interval_seconds=0),
+        backoff=BackoffConfig(max_attempts=4, initial_seconds=1, max_seconds=10),
+        circuit_breaker_threshold=2,
+        circuit_breaker_cooldown_seconds=45,
+        clock=clock.monotonic,
+        sleep=clock.sleep,
+        random=lambda: 0.0,
+    )
+
+    def operation() -> str:
+        nonlocal calls
+        calls += 1
+        raise RateLimitExceeded("qqmusic 429")
+
+    with pytest.raises(CircuitBreakerOpen):
+        with rate_limit_context(destination_platform="qqmusic", query="song artist"):
+            policy.execute("qqmusic track search", operation)
+
+    throttle_records = [
+        fields
+        for message, fields in logger.records
+        if message == "qqmusic search throttled"
+    ]
+    assert calls == 2
+    assert throttle_records[-1]["action"] == "open_circuit"
+    assert throttle_records[-1]["consecutive_failures"] == 2
+    assert throttle_records[-1]["circuit_breaker_threshold"] == 2
+    circuit_fields = _record_with_message(logger.records, "qqmusic circuit breaker opened")
+    assert circuit_fields["consecutive_failures"] == 2
+    assert circuit_fields["retry_after_seconds"] == 45
+    assert circuit_fields["destination_platform"] == "qqmusic"
+    assert circuit_fields["query"] == "song artist"

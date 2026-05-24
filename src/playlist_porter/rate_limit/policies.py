@@ -576,6 +576,21 @@ class QQMusicRateLimitPolicy:
                         error=exc,
                     )
                     raise
+                next_failure_count = self._consecutive_failures + 1
+                if _is_qqmusic_track_search(operation_name) and isinstance(
+                    exc, RateLimitExceeded
+                ):
+                    self._log_qqmusic_search_throttle(
+                        operation_name,
+                        attempt=attempt,
+                        retry_after_seconds=exc.retry_after_seconds,
+                        action=self._qqmusic_search_throttle_action(
+                            exc,
+                            attempt=attempt,
+                            next_failure_count=next_failure_count,
+                        ),
+                        consecutive_failures=next_failure_count,
+                    )
                 self._record_retryable_failure(operation_name)
                 if _retry_after_exceeds_budget(exc, self.backoff.max_seconds):
                     logger.warning(
@@ -585,6 +600,7 @@ class QQMusicRateLimitPolicy:
                         category=exc.category,
                         retry_after_seconds=exc.retry_after_seconds,
                         max_seconds=self.backoff.max_seconds,
+                        **current_rate_limit_context(),
                     )
                     raise RetryBudgetExceeded(
                         _retry_budget_message(
@@ -608,6 +624,7 @@ class QQMusicRateLimitPolicy:
                         attempts=self.backoff.max_attempts,
                         category=exc.category,
                         error=exc,
+                        **current_rate_limit_context(),
                     )
                     raise RetryBudgetExceeded(
                         _retry_budget_message(
@@ -629,6 +646,7 @@ class QQMusicRateLimitPolicy:
                     category=exc.category,
                     delay_seconds=delay,
                     error=exc,
+                    **current_rate_limit_context(),
                 )
                 self.sleep(delay)
             else:
@@ -658,6 +676,43 @@ class QQMusicRateLimitPolicy:
         cap = _capped_exponential_delay(self.backoff, retry_index)
         return self.random() * cap
 
+    def _log_qqmusic_search_throttle(
+        self,
+        operation_name: str,
+        *,
+        attempt: int,
+        retry_after_seconds: float | None,
+        action: str,
+        consecutive_failures: int,
+    ) -> None:
+        logger.warning(
+            "qqmusic search throttled",
+            operation=operation_name,
+            attempt=attempt,
+            category=RetryCategory.THROTTLED,
+            retry_after_seconds=retry_after_seconds,
+            action=action,
+            consecutive_failures=consecutive_failures,
+            circuit_breaker_threshold=self.circuit_breaker_threshold,
+            **current_rate_limit_context(),
+        )
+
+    def _qqmusic_search_throttle_action(
+        self,
+        exc: RetryPolicyError,
+        *,
+        attempt: int,
+        next_failure_count: int,
+    ) -> str:
+        if next_failure_count >= self.circuit_breaker_threshold:
+            return "open_circuit"
+        if attempt >= self.backoff.max_attempts or _retry_after_exceeds_budget(
+            exc,
+            self.backoff.max_seconds,
+        ):
+            return "pause_for_resume"
+        return "retry_with_budget"
+
     def _record_retryable_failure(self, operation_name: str) -> None:
         self._consecutive_failures += 1
         if self._consecutive_failures >= self.circuit_breaker_threshold:
@@ -667,6 +722,7 @@ class QQMusicRateLimitPolicy:
                 operation=operation_name,
                 consecutive_failures=self._consecutive_failures,
                 retry_after_seconds=self.circuit_breaker_cooldown_seconds,
+                **current_rate_limit_context(),
             )
             raise CircuitBreakerOpen(
                 f"{operation_name} paused after repeated QQ Music failures",
@@ -682,6 +738,7 @@ class QQMusicRateLimitPolicy:
                 "qqmusic circuit breaker still open",
                 operation=operation_name,
                 retry_after_seconds=self.circuit_breaker_cooldown_seconds - elapsed,
+                **current_rate_limit_context(),
             )
             raise CircuitBreakerOpen(
                 f"{operation_name} paused while QQ Music circuit breaker is open",
@@ -697,6 +754,10 @@ def _is_retryable(category: RetryCategory) -> bool:
         RetryCategory.THROTTLED,
         RetryCategory.TEMPORARY_SERVER,
     }
+
+
+def _is_qqmusic_track_search(operation_name: str) -> bool:
+    return operation_name == "qqmusic track search"
 
 
 def _capped_exponential_delay(backoff: BackoffConfig, retry_index: int) -> float:
