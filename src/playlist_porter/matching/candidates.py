@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+import re
+from typing import Literal, Protocol
 
 from loguru import logger
 
@@ -17,6 +18,7 @@ from playlist_porter.models import MatchDecision, Playlist, TrackCandidate, Univ
 from playlist_porter.normalization import (
     normalize_text,
     normalize_text_forms,
+    normalize_title,
     normalize_title_forms,
 )
 from playlist_porter.platforms.base import BasePlatform
@@ -25,6 +27,9 @@ from playlist_porter.rate_limit import rate_limit_context
 
 MATCH_DIAGNOSTICS = diagnostic_logger("match")
 DEFAULT_MAX_QUERIES_PER_TRACK = 4
+ADAPTIVE_MAX_QUERIES_PER_TRACK = 2
+QueryStrategy = Literal["broad", "adaptive"]
+_FEATURE_MARKER_RE = re.compile(r"\b(?:feat|featuring|ft|with|w)\.?\b", re.IGNORECASE)
 
 
 class FreshSearchBudgetExceeded(RuntimeError):
@@ -109,6 +114,68 @@ def build_search_queries(track: UniversalTrack) -> tuple[str, ...]:
     return tuple(dict.fromkeys(query for query in queries if query))
 
 
+def build_adaptive_search_queries(track: UniversalTrack) -> tuple[str, ...]:
+    """Build low-query live-search queries ordered by targeted matching value."""
+
+    title_form = normalize_title(track.title)
+    primary_artist = normalize_text(track.primary_artist)
+    queries: list[str] = []
+
+    if not title_form.core or not primary_artist:
+        return tuple()
+
+    first_title = _adaptive_version_title(title_form.core, title_form.version_tags)
+    queries.append(normalize_text(f"{first_title} {primary_artist}"))
+
+    if title_form.version_tags:
+        queries.append(normalize_text(f"{title_form.core} {primary_artist}"))
+        return _dedupe_queries(queries)
+
+    secondary_artist = _select_adaptive_secondary_artist(track)
+    if secondary_artist is not None:
+        queries.append(normalize_text(f"{title_form.core} {primary_artist} {secondary_artist}"))
+    elif title_form.full != title_form.core:
+        queries.append(normalize_text(f"{title_form.full} {primary_artist}"))
+
+    return _dedupe_queries(queries)
+
+
+def _adaptive_version_title(core_title: str, version_tags: tuple[str, ...]) -> str:
+    core_tokens = set(core_title.split())
+    missing_tags = []
+    for tag in version_tags:
+        tag_text = tag.replace("_", " ")
+        if " " in tag_text:
+            if tag_text not in core_title:
+                missing_tags.append(tag)
+        elif tag_text not in core_tokens:
+            missing_tags.append(tag)
+    if not missing_tags:
+        return core_title
+    return normalize_text(f"{core_title} {' '.join(missing_tags)}")
+
+
+def _select_adaptive_secondary_artist(track: UniversalTrack) -> str | None:
+    primary_artist = normalize_text(track.primary_artist)
+    secondary_artists = [normalize_text(artist) for artist in track.artists[1:]]
+    secondary_artists = [
+        artist for artist in secondary_artists if artist and artist != primary_artist
+    ]
+    if not secondary_artists:
+        return None
+
+    normalized_title = normalize_text(track.title)
+    if _FEATURE_MARKER_RE.search(track.title):
+        for artist in secondary_artists:
+            if artist in normalized_title:
+                return artist
+    return secondary_artists[0]
+
+
+def _dedupe_queries(queries: list[str]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(query for query in queries if query))
+
+
 def generate_candidates(
     source_track: UniversalTrack,
     destination: BasePlatform,
@@ -119,17 +186,23 @@ def generate_candidates(
     search_cache: DestinationSearchCache | None = None,
     max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
     fresh_search_budget: FreshSearchBudget | None = None,
+    query_strategy: QueryStrategy = "broad",
 ) -> list[TrackCandidate]:
     """Search a destination adapter in stages and de-duplicate results."""
 
     by_identity: dict[str, TrackCandidate] = {}
-    queries = build_search_queries(source_track)
+    queries = (
+        build_adaptive_search_queries(source_track)
+        if query_strategy == "adaptive"
+        else build_search_queries(source_track)
+    )
     scoring_config = config or ScoringConfig()
-    query_budget = max(1, max_queries_per_track)
+    query_budget = min(max(1, max_queries_per_track), len(queries))
     logger.debug(
         "generated search queries",
         query_count=len(queries),
         destination_platform=destination.platform_name,
+        query_strategy=query_strategy,
     )
     MATCH_DIAGNOSTICS.debug(
         "source track search queries generated",
@@ -138,6 +211,7 @@ def generate_candidates(
         destination_platform=destination.platform_name,
         per_query_limit=per_query_limit,
         candidate_limit=limit,
+        query_strategy=query_strategy,
     )
 
     search_count = 0
@@ -177,7 +251,11 @@ def generate_candidates(
                 by_identity[identity] = candidate
         ranked_so_far = _rank_candidates(by_identity, limit=limit)
         interim_decision = decide_match(source_track, ranked_so_far, config=scoring_config)
-        if _should_stop_staged_search(source_track, interim_decision.status.value):
+        if _should_stop_staged_search(
+            source_track,
+            interim_decision.status.value,
+            stop_on_high_confidence=query_strategy == "adaptive",
+        ):
             MATCH_DIAGNOSTICS.debug(
                 "destination search stopped after confident staged result",
                 source_track=track_summary(source_track),
@@ -214,11 +292,18 @@ def generate_candidates(
     return result
 
 
-def _should_stop_staged_search(source_track: UniversalTrack, status: str) -> bool:
+def _should_stop_staged_search(
+    source_track: UniversalTrack,
+    status: str,
+    *,
+    stop_on_high_confidence: bool = False,
+) -> bool:
     if status == "isrc_exact":
         return True
     if status != "metadata_high_confidence":
         return False
+    if stop_on_high_confidence:
+        return True
     return all(
         title_form.full == title_form.core and not title_form.version_tags
         for title_form in normalize_title_forms(source_track.title)
@@ -298,6 +383,7 @@ def match_track(
     search_cache: DestinationSearchCache | None = None,
     max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
     fresh_search_budget: FreshSearchBudget | None = None,
+    query_strategy: QueryStrategy = "broad",
 ) -> MatchDecision:
     """Generate candidates and assign one match decision for a source track."""
 
@@ -324,6 +410,7 @@ def match_track(
         search_cache=search_cache,
         max_queries_per_track=max_queries_per_track,
         fresh_search_budget=fresh_search_budget,
+        query_strategy=query_strategy,
     )
     decision = decide_match(source_track, candidates, config=scoring_config)
     source_evidence = _source_public_link_evidence(source_track)
@@ -357,6 +444,7 @@ def match_playlist(
     search_cache: DestinationSearchCache | None = None,
     max_queries_per_track: int = DEFAULT_MAX_QUERIES_PER_TRACK,
     fresh_search_budget: FreshSearchBudget | None = None,
+    query_strategy: QueryStrategy = "broad",
 ) -> list[MatchDecision]:
     """Match all source playlist tracks against a destination adapter."""
 
@@ -379,6 +467,7 @@ def match_playlist(
                 search_cache=search_cache,
                 max_queries_per_track=max_queries_per_track,
                 fresh_search_budget=fresh_search_budget,
+                query_strategy=query_strategy,
             )
         )
         report_progress(
@@ -400,9 +489,11 @@ def match_playlist(
 
 
 __all__ = [
+    "ADAPTIVE_MAX_QUERIES_PER_TRACK",
     "DEFAULT_MAX_QUERIES_PER_TRACK",
     "FreshSearchBudget",
     "FreshSearchBudgetExceeded",
+    "build_adaptive_search_queries",
     "build_search_queries",
     "generate_candidates",
     "match_playlist",

@@ -24,6 +24,7 @@ from playlist_porter.diagnostics import (
     write_pair_snapshot,
 )
 from playlist_porter.matching.candidates import (
+    ADAPTIVE_MAX_QUERIES_PER_TRACK,
     DEFAULT_MAX_QUERIES_PER_TRACK,
     FreshSearchBudget,
     FreshSearchBudgetExceeded,
@@ -58,7 +59,7 @@ WRITABLE_AUTO_STATUSES = {
 MATCH_SAVE_BATCH_SIZE = 10
 LIVE_MATCH_DESTINATIONS = {"spotify", "qqmusic"}
 LIVE_MATCH_FRESH_SEARCH_BUDGET = 500
-LIVE_MATCH_MAX_QUERIES_PER_TRACK = 1
+LIVE_MATCH_MAX_QUERIES_PER_TRACK = ADAPTIVE_MAX_QUERIES_PER_TRACK
 
 PlatformName = Literal["mock", "spotify", "qqmusic"]
 DestinationTargetType = Literal["playlist", "liked_songs"]
@@ -685,6 +686,7 @@ def _match_playlist_incrementally(
                 search_cache=repository,
                 fresh_search_budget=fresh_search_budget,
                 max_queries_per_track=max_queries_per_track,
+                query_strategy="adaptive" if live_match else "broad",
             )
         except (
             CircuitBreakerOpen,
