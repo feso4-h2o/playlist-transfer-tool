@@ -111,7 +111,7 @@ def test_spotify_replay_fixture_covers_historical_ambiguous_match_regression() -
     assert UnavailableReason.AMBIGUOUS_CANDIDATES in decision.reason_codes
 
 
-def test_spotify_replay_fixture_covers_historical_low_confidence_regression() -> None:
+def test_spotify_replay_fixture_keeps_alias_shaped_candidate_for_review() -> None:
     payload = _fixture_payload("spotify-search-results.json")
     source_record = _result_by_source_title(payload, "Papillon")["source_track"]
     source_track = UniversalTrack.model_validate(source_record)
@@ -119,10 +119,10 @@ def test_spotify_replay_fixture_covers_historical_low_confidence_regression() ->
 
     decision = match_track(source_track, adapter)
 
-    assert decision.status is MatchStatus.NOT_FOUND
+    assert decision.status is MatchStatus.NEEDS_REVIEW
     assert decision.score == 0.658
     assert decision.selected_candidate is None
-    assert UnavailableReason.LOW_CONFIDENCE in decision.reason_codes
+    assert decision.reason_codes == [UnavailableReason.ARTIST_MISMATCH]
 
 
 def test_spotify_replay_fixture_covers_historical_version_mismatch_candidate_reasons() -> None:
@@ -135,10 +135,16 @@ def test_spotify_replay_fixture_covers_historical_version_mismatch_candidate_rea
 
 
 @pytest.mark.parametrize(
-    ("source_title", "expected_decision_reasons", "expected_top_candidate_reasons"),
+    (
+        "source_title",
+        "expected_status",
+        "expected_decision_reasons",
+        "expected_top_candidate_reasons",
+    ),
     [
         (
             "\u7f8e\u4eba",
+            MatchStatus.NOT_FOUND,
             [
                 UnavailableReason.LOW_CONFIDENCE,
                 UnavailableReason.DURATION_MISMATCH,
@@ -148,19 +154,21 @@ def test_spotify_replay_fixture_covers_historical_version_mismatch_candidate_rea
         ),
         (
             "Barricades (\u67b7\u9501)",
-            [UnavailableReason.LOW_CONFIDENCE, UnavailableReason.ARTIST_MISMATCH],
+            MatchStatus.NEEDS_REVIEW,
+            [UnavailableReason.AMBIGUOUS_CANDIDATES, UnavailableReason.ARTIST_MISMATCH],
             "artist_mismatch",
         ),
     ],
 )
 def test_spotify_replay_fixture_covers_non_english_artist_reason_regressions(
     source_title: str,
+    expected_status: MatchStatus,
     expected_decision_reasons: list[UnavailableReason],
     expected_top_candidate_reasons: str,
 ) -> None:
     decision = _decision_from_replay_fixture("spotify-search-results.json", source_title)
 
-    assert decision.status is MatchStatus.NOT_FOUND
+    assert decision.status is expected_status
     assert decision.reason_codes == expected_decision_reasons
     assert decision.candidates[0].evidence["reason_codes"] == expected_top_candidate_reasons
 
@@ -184,11 +192,8 @@ def test_qqmusic_replay_fixture_covers_translated_artist_name_mismatch_candidate
         "Dance with STEEL BALL RUN",
     )
 
-    assert decision.status is MatchStatus.NOT_FOUND
-    assert decision.reason_codes == [
-        UnavailableReason.LOW_CONFIDENCE,
-        UnavailableReason.ARTIST_MISMATCH,
-    ]
+    assert decision.status is MatchStatus.NEEDS_REVIEW
+    assert decision.reason_codes == [UnavailableReason.ARTIST_MISMATCH]
     assert decision.candidates[0].track.platform_track_id == "650091207:1"
     assert decision.candidates[0].evidence["reason_codes"] == "artist_mismatch"
 

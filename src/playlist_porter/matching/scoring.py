@@ -23,7 +23,7 @@ class ScoringConfig:
     duration_mismatch_seconds: int = 5
     duration_max_penalty_seconds: int = 30
     high_confidence_threshold: float = 0.88
-    medium_confidence_threshold: float = 0.72
+    medium_confidence_threshold: float = 0.65
     ambiguity_delta: float = 0.03
 
 
