@@ -23,9 +23,14 @@ from playlist_porter.diagnostics import (
     track_summary,
     write_pair_snapshot,
 )
-from playlist_porter.matching.candidates import match_playlist
+from playlist_porter.matching.candidates import (
+    DEFAULT_MAX_QUERIES_PER_TRACK,
+    FreshSearchBudget,
+    FreshSearchBudgetExceeded,
+    match_track,
+)
 from playlist_porter.matching.status import MatchStatus
-from playlist_porter.models import MatchDecision, TrackCandidate, TransferRun
+from playlist_porter.models import MatchDecision, Playlist, TrackCandidate, TransferRun
 from playlist_porter.persistence.exports import export_reports
 from playlist_porter.persistence.repositories import (
     WRITE_SKIP_EXISTING_STEP,
@@ -39,11 +44,21 @@ from playlist_porter.platforms.mock import MockAdapter
 from playlist_porter.platforms.qqmusic import QQMusicAdapter, QQMusicConfig
 from playlist_porter.platforms.spotify import SpotifyAdapter
 from playlist_porter.progress import ProgressReporter, report_progress
+from playlist_porter.rate_limit import (
+    CircuitBreakerOpen,
+    RateLimitExceeded,
+    RetryBudgetExceeded,
+    TemporaryServerCircuitOpen,
+)
 
 WRITABLE_AUTO_STATUSES = {
     MatchStatus.ISRC_EXACT,
     MatchStatus.METADATA_HIGH_CONFIDENCE,
 }
+MATCH_SAVE_BATCH_SIZE = 10
+LIVE_MATCH_DESTINATIONS = {"spotify", "qqmusic"}
+LIVE_MATCH_FRESH_SEARCH_BUDGET = 500
+LIVE_MATCH_MAX_QUERIES_PER_TRACK = 1
 
 PlatformName = Literal["mock", "spotify", "qqmusic"]
 DestinationTargetType = Literal["playlist", "liked_songs"]
@@ -71,6 +86,34 @@ class PreflightError(RuntimeError):
     def __init__(self, result: PreflightResult) -> None:
         self.result = result
         super().__init__("transfer preflight failed: " + "; ".join(result.issues))
+
+
+class MatchRunPaused(RuntimeError):
+    """Raised when live matching should be resumed after provider cooldown."""
+
+    def __init__(
+        self,
+        *,
+        transfer_run_id: str,
+        destination_platform: str,
+        completed_count: int,
+        total_count: int,
+        reason: str,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        self.transfer_run_id = transfer_run_id
+        self.destination_platform = destination_platform
+        self.completed_count = completed_count
+        self.total_count = total_count
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
+        message = (
+            f"matching paused for {destination_platform} after "
+            f"{completed_count}/{total_count} tracks: {reason}"
+        )
+        if retry_after_seconds is not None:
+            message += f"; retry after {retry_after_seconds:g}s"
+        super().__init__(message)
 
 
 @dataclass(frozen=True)
@@ -494,9 +537,11 @@ def run_transfer_with_adapters(
 
     if created or dry_run:
         repository.save_source_playlist(transfer_run_id, playlist)
-        decisions = match_playlist(
+        decisions = _match_playlist_incrementally(
             playlist,
             destination,
+            repository=repository,
+            transfer_run_id=transfer_run_id,
             progress_reporter=progress_reporter,
         )
         logger.info(
@@ -511,7 +556,6 @@ def run_transfer_with_adapters(
             decision_count=len(decisions),
             candidate_count=sum(len(decision.candidates) for decision in decisions),
         )
-        repository.save_match_decisions(transfer_run_id, decisions)
     else:
         logger.info("syncing metrics for existing run", run_id=transfer_run_id)
         repository.sync_metrics(transfer_run_id)
@@ -566,6 +610,159 @@ def run_transfer_with_adapters(
         skipped_count=write_result.skipped_count,
         report_paths=report_paths,
         metrics=metrics,
+    )
+
+
+def _match_playlist_incrementally(
+    playlist: Playlist,
+    destination: BasePlatform,
+    *,
+    repository: TransferRepository,
+    transfer_run_id: str,
+    progress_reporter: ProgressReporter | None = None,
+    save_batch_size: int = MATCH_SAVE_BATCH_SIZE,
+) -> list[MatchDecision]:
+    """Match unsaved source tracks and persist decisions in small batches."""
+
+    total = len(playlist.tracks)
+    persisted_source_ids = repository.load_match_decision_source_ids(transfer_run_id)
+    decisions: list[MatchDecision] = []
+    pending: list[MatchDecision] = []
+    completed_count = 0
+    live_match = destination.platform_name in LIVE_MATCH_DESTINATIONS
+    fresh_search_budget = (
+        FreshSearchBudget(LIVE_MATCH_FRESH_SEARCH_BUDGET) if live_match else None
+    )
+    max_queries_per_track = (
+        LIVE_MATCH_MAX_QUERIES_PER_TRACK
+        if live_match
+        else DEFAULT_MAX_QUERIES_PER_TRACK
+    )
+    report_progress(progress_reporter, phase="match", current=0, total=total)
+    logger.info(
+        "incremental playlist matching started",
+        run_id=transfer_run_id,
+        destination_platform=destination.platform_name,
+        track_count=total,
+        persisted_decision_count=len(persisted_source_ids),
+        fresh_search_budget=(
+            fresh_search_budget.limit if fresh_search_budget is not None else None
+        ),
+        max_queries_per_track=max_queries_per_track,
+    )
+    for index, track in enumerate(playlist.tracks, start=1):
+        source_track_id = str(track.internal_id)
+        if source_track_id in persisted_source_ids:
+            decision = repository.load_match_decision(transfer_run_id, source_track_id)
+            if decision is not None:
+                decisions.append(decision)
+                completed_count += 1
+                report_progress(
+                    progress_reporter,
+                    phase="match",
+                    current=index,
+                    total=total,
+                    label=track.title,
+                )
+                WORKFLOW_DIAGNOSTICS.debug(
+                    "persisted match decision skipped",
+                    run_id=transfer_run_id,
+                    source_track=track_summary(track),
+                    destination_platform=destination.platform_name,
+                )
+                continue
+        report_progress(
+            progress_reporter,
+            phase="match",
+            current=index - 1,
+            total=total,
+            label=track.title,
+        )
+        try:
+            decision = match_track(
+                track,
+                destination,
+                search_cache=repository,
+                fresh_search_budget=fresh_search_budget,
+                max_queries_per_track=max_queries_per_track,
+            )
+        except (
+            CircuitBreakerOpen,
+            FreshSearchBudgetExceeded,
+            RateLimitExceeded,
+            RetryBudgetExceeded,
+            TemporaryServerCircuitOpen,
+        ) as exc:
+            if pending:
+                repository.save_match_decisions(transfer_run_id, pending)
+                completed_count += len(pending)
+                pending.clear()
+            repository.sync_metrics(transfer_run_id)
+            raise _match_pause_from_exception(
+                exc,
+                transfer_run_id=transfer_run_id,
+                destination_platform=destination.platform_name,
+                completed_count=completed_count,
+                total_count=total,
+            ) from exc
+        decisions.append(decision)
+        pending.append(decision)
+        if len(pending) >= save_batch_size:
+            repository.save_match_decisions(transfer_run_id, pending)
+            completed_count += len(pending)
+            pending.clear()
+        report_progress(
+            progress_reporter,
+            phase="match",
+            current=index,
+            total=total,
+            label=None,
+        )
+    if pending:
+        repository.save_match_decisions(transfer_run_id, pending)
+        completed_count += len(pending)
+    logger.info(
+        "incremental playlist matching finished",
+        run_id=transfer_run_id,
+        destination_platform=destination.platform_name,
+        track_count=total,
+        completed_count=completed_count,
+        decision_count=len(decisions),
+        candidate_count=sum(len(decision.candidates) for decision in decisions),
+    )
+    return decisions
+
+
+def _match_pause_from_exception(
+    exc: CircuitBreakerOpen
+    | FreshSearchBudgetExceeded
+    | RateLimitExceeded
+    | RetryBudgetExceeded
+    | TemporaryServerCircuitOpen,
+    *,
+    transfer_run_id: str,
+    destination_platform: str,
+    completed_count: int,
+    total_count: int,
+) -> MatchRunPaused:
+    retry_after = getattr(exc, "retry_after_seconds", None)
+    if isinstance(exc, CircuitBreakerOpen):
+        reason = "destination search circuit breaker is open"
+    elif isinstance(exc, TemporaryServerCircuitOpen):
+        reason = "destination search temporary server failures reached pause threshold"
+    elif isinstance(exc, FreshSearchBudgetExceeded):
+        reason = "destination fresh search budget was exhausted"
+    elif isinstance(exc, RateLimitExceeded):
+        reason = "destination search rate limit was reached"
+    else:
+        reason = "destination search retry budget was exhausted"
+    return MatchRunPaused(
+        transfer_run_id=transfer_run_id,
+        destination_platform=destination_platform,
+        completed_count=completed_count,
+        total_count=total_count,
+        reason=f"{reason}: {exc}",
+        retry_after_seconds=retry_after,
     )
 
 
@@ -1481,6 +1678,7 @@ def _writable_path_issues(
 
 __all__ = [
     "ExecuteResult",
+    "MatchRunPaused",
     "PlatformName",
     "PreflightError",
     "PreflightResult",

@@ -22,10 +22,12 @@ from playlist_porter.models import (
     TransferRun,
     UniversalTrack,
 )
+from playlist_porter.normalization import normalize_text
 from playlist_porter.persistence.database import (
     candidate_tracks,
     create_schema,
     create_sqlite_engine,
+    destination_search_cache,
     match_decisions,
     source_tracks,
     transfer_metrics,
@@ -37,6 +39,7 @@ from playlist_porter.persistence.database import (
 WRITE_TRACK_STEP = "write_track"
 WRITE_SKIP_EXISTING_STEP = "write_skip_existing"
 WRITE_SKIP_RESUME_STEP = "write_skip_resume"
+SEARCH_CACHE_SCHEMA_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -295,6 +298,79 @@ class TransferRepository:
             ).mappings()
             return [_candidate_from_row(row) for row in rows]
 
+    def load_cached_search_results(
+        self,
+        destination_platform: str,
+        query: str,
+        limit: int,
+        *,
+        options: dict[str, Any] | None = None,
+    ) -> list[TrackCandidate] | None:
+        """Load cached destination search candidates for a platform/query/limit."""
+
+        cache_key = _search_cache_key(destination_platform, query, limit, options=options)
+        with self.engine.connect() as connection:
+            row = connection.execute(
+                select(destination_search_cache.c.candidates_json)
+                .where(
+                    destination_search_cache.c.destination_platform
+                    == cache_key["destination_platform"]
+                )
+                .where(
+                    destination_search_cache.c.normalized_query
+                    == cache_key["normalized_query"]
+                )
+                .where(destination_search_cache.c.result_limit == cache_key["result_limit"])
+                .where(destination_search_cache.c.options_json == cache_key["options_json"])
+                .where(
+                    destination_search_cache.c.schema_version
+                    == cache_key["schema_version"]
+                )
+            ).first()
+        if row is None:
+            return None
+        payload = _json_loads(row.candidates_json, default=[])
+        return [TrackCandidate.model_validate(candidate) for candidate in payload]
+
+    def save_cached_search_results(
+        self,
+        destination_platform: str,
+        query: str,
+        limit: int,
+        candidates: list[TrackCandidate],
+        *,
+        options: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist destination search candidates for reuse by later runs."""
+
+        now = _datetime_to_text(_now())
+        values = {
+            **_search_cache_key(destination_platform, query, limit, options=options),
+            "candidates_json": _json_dumps(
+                [candidate.model_dump(mode="json") for candidate in candidates]
+            ),
+            "created_at": now,
+            "updated_at": now,
+        }
+        statement = sqlite_insert(destination_search_cache).values(values)
+        connection_values = {
+            "candidates_json": statement.excluded.candidates_json,
+            "updated_at": statement.excluded.updated_at,
+        }
+        with self.engine.begin() as connection:
+            connection.execute(
+                statement.on_conflict_do_update(
+                    index_elements=[
+                        destination_search_cache.c.destination_platform,
+                        destination_search_cache.c.normalized_query,
+                        destination_search_cache.c.result_limit,
+                        destination_search_cache.c.options_json,
+                        destination_search_cache.c.schema_version,
+                    ],
+                    set_=connection_values,
+                )
+            )
+
     def save_match_decision(
         self,
         transfer_run_id: str | UUID,
@@ -341,6 +417,39 @@ class TransferRepository:
             self._decision_from_row(str(transfer_run_id), row)
             for row in decision_rows
         ]
+
+    def load_match_decision(
+        self,
+        transfer_run_id: str | UUID,
+        source_track_id: str | UUID,
+    ) -> MatchDecision | None:
+        """Load one persisted match decision for a source track."""
+
+        run_id = str(transfer_run_id)
+        source_id = str(source_track_id)
+        with self.engine.connect() as connection:
+            row = connection.execute(
+                select(match_decisions)
+                .where(match_decisions.c.transfer_run_id == run_id)
+                .where(match_decisions.c.source_track_internal_id == source_id)
+            ).mappings().first()
+        if row is None:
+            return None
+        return self._decision_from_row(run_id, row)
+
+    def load_match_decision_source_ids(
+        self,
+        transfer_run_id: str | UUID,
+    ) -> set[str]:
+        """Return source track ids with persisted match decisions for a run."""
+
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                select(match_decisions.c.source_track_internal_id).where(
+                    match_decisions.c.transfer_run_id == str(transfer_run_id)
+                )
+            )
+            return {str(row.source_track_internal_id) for row in rows}
 
     def save_user_override(
         self,
@@ -1010,6 +1119,22 @@ def _candidate_from_row(row: RowMapping) -> TrackCandidate:
     )
 
 
+def _search_cache_key(
+    destination_platform: str,
+    query: str,
+    limit: int,
+    *,
+    options: dict[str, Any] | None,
+) -> dict[str, Any]:
+    return {
+        "destination_platform": destination_platform,
+        "normalized_query": normalize_text(query),
+        "result_limit": limit,
+        "options_json": _json_dumps(options or {}),
+        "schema_version": SEARCH_CACHE_SCHEMA_VERSION,
+    }
+
+
 def _metrics_from_row(row: RowMapping) -> TransferMetrics:
     return TransferMetrics(
         transfer_run_id=row["transfer_run_id"],
@@ -1120,6 +1245,7 @@ __all__ = [
     "TransferRepository",
     "TransferRunRecord",
     "UserOverride",
+    "SEARCH_CACHE_SCHEMA_VERSION",
     "WRITE_SKIP_EXISTING_STEP",
     "WRITE_SKIP_RESUME_STEP",
     "WRITE_TRACK_STEP",

@@ -35,7 +35,8 @@ The generated file includes top-level workflow state:
 - `report_format`: `json`, `csv`, or `both`; missing or empty values default to
   `json`.
 - `run_id`: the transfer run used by `review`, `write`, and `export-report`.
-  A successful `match` updates this value automatically.
+  A successful or paused `match` updates this value automatically so the same
+  run can be resumed or reviewed later.
 - `source_platform` and `destination_platform`: the transfer direction used
   throughout the run.
 
@@ -45,7 +46,9 @@ It also includes platform and command sections:
 - `spotify`: local Spotify behavior such as token cache path and playlist
   visibility for created playlists.
 - `qqmusic`: QQ Music adapter behavior flags and page size.
-- `commands.match`: `source_playlist` and `restart`.
+- `commands.match`: `source_playlist` and `restart`. Keep `restart` as `false`
+  to continue a saved or paused run; set it to `true` only to intentionally
+  start a new match run.
 - `commands.write`: `destination_target_type`, `destination_playlist_id`, and
   `create_playlist`.
 

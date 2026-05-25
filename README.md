@@ -78,7 +78,9 @@ or generated reports.
 Use the same lifecycle for Spotify, QQ Music, and mock fixture runs:
 
 1. `match`: read source tracks, search the destination, score candidates,
-   persist decisions, and export reports.
+   persist decisions, and export reports. Large live matches persist progress
+   incrementally and can be resumed if a provider cooldown or internal search
+   budget pauses the run.
 2. `review`: accept or reject uncertain matches from a persisted run.
 3. `write`: write approved matches from the reviewed run to the destination.
 4. `export-report`: regenerate reports for an existing run.

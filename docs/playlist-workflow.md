@@ -159,6 +159,31 @@ the resolved run ID back to top-level `run_id` after success. `review`, `write`,
 and `export-report` load that persisted run and validate that it matches the
 configured source and destination platforms.
 
+## Resuming Paused Live Matches
+
+Live Spotify and QQ Music matching persists completed decisions during the
+`match` command. If a large run pauses because the destination provider asks for
+a long cooldown, repeated temporary server errors cluster, or the internal fresh
+search budget is reached, the CLI prints the run ID, completed count, reason,
+and the same `playlist-porter match --config ...` command to resume later.
+
+Leave `commands.match.restart` as `false` when resuming. The next `match`
+invocation trusts persisted decisions for the saved run, skips those source
+tracks, reuses cached destination searches, and continues matching the remaining
+playlist entries with a fresh invocation budget. Set `restart` to `true` only
+when you intentionally want to discard the current run's matched decisions and
+start over.
+
+For Spotify rate-limit or cooldown pauses, wait 24 hours before resuming when
+practical. Temporary Spotify server-instability pauses include a shorter
+suggested wait in the CLI output. These pacing and search-budget controls are
+internal defaults; there are no config fields or CLI flags for them.
+
+QQ Music rate limits are usually more forgiving than Spotify's hard cooldowns,
+but large QQ Music destination matches still use the same internal fresh-search
+budget. If a large playlist pauses on budget, resume later with the printed
+command instead of forcing all remaining searches into one run.
+
 CLI options are reserved for command selection, logging, config file selection,
 `init-config` file management, and immediate review actions. Review actions can
 be supplied with:

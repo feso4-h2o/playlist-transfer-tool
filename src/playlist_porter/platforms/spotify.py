@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from datetime import date
 from typing import Any
@@ -25,6 +26,7 @@ from playlist_porter.rate_limit import (
     RateLimitExceeded,
     RollingWindowLimiter,
     SpotifyRateLimitPolicy,
+    SpotifyRequestKind,
     TemporaryServerError,
     TransientNetworkError,
     ValidationFailure,
@@ -33,6 +35,10 @@ from playlist_porter.rate_limit import (
 SPOTIFY_BATCH_LIMIT = 100
 SPOTIFY_LIBRARY_BATCH_LIMIT = 40
 SPOTIFY_LIKED_SONGS_TARGET_ID = "liked_songs"
+SPOTIFY_RETRY_AFTER_TEXT_RE = re.compile(
+    r"Retry\s+will\s+occur\s+after:\s*(?P<seconds>\d+(?:\.\d+)?)\s*s",
+    re.IGNORECASE,
+)
 
 
 class SpotifyAdapter(BasePlatform):
@@ -127,6 +133,7 @@ class SpotifyAdapter(BasePlatform):
         payload = self._call(
             "spotify track search",
             lambda: client.search(q=query, type="track", limit=search_limit),
+            request_kind="search",
         )
         items = ((payload.get("tracks") or {}).get("items") or [])[:search_limit]
         candidates: list[TrackCandidate] = []
@@ -396,10 +403,17 @@ class SpotifyAdapter(BasePlatform):
         client = self._client_or_raise()
         return client
 
-    def _call(self, operation_name: str, operation: Callable[[], Any]) -> Any:
+    def _call(
+        self,
+        operation_name: str,
+        operation: Callable[[], Any],
+        *,
+        request_kind: SpotifyRequestKind = "default",
+    ) -> Any:
         return self.rate_limit_policy.execute(
             operation_name,
             lambda: _invoke_spotify_operation(operation),
+            request_kind=request_kind,
         )
 
 
@@ -421,6 +435,7 @@ def _invoke_spotify_operation(operation: Callable[[], Any]) -> Any:
 def _spotify_client(auth_manager: Any) -> Spotify:
     return Spotify(
         auth_manager=auth_manager,
+        requests_session=False,
         retries=0,
         status_retries=0,
     )
@@ -469,6 +484,16 @@ def _search_score(query: str, track: UniversalTrack) -> float:
 def _retry_after_seconds(exc: SpotifyException) -> float | None:
     headers = getattr(exc, "headers", None) or {}
     value = headers.get("Retry-After") or headers.get("retry-after")
+    parsed = _parse_retry_after_seconds(value)
+    if parsed is not None:
+        return parsed
+    text_match = SPOTIFY_RETRY_AFTER_TEXT_RE.search(str(exc))
+    if text_match is None:
+        return None
+    return _parse_retry_after_seconds(text_match.group("seconds"))
+
+
+def _parse_retry_after_seconds(value: object) -> float | None:
     if value is None:
         return None
     try:

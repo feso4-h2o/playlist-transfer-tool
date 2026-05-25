@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from spotipy.exceptions import SpotifyOauthError
+from spotipy.exceptions import SpotifyException, SpotifyOauthError
 
 from playlist_porter.config import SpotifyConfig
 from playlist_porter.matching.candidates import generate_candidates
@@ -15,7 +15,14 @@ from playlist_porter.platforms.spotify import (
     SpotifyAdapter,
 )
 from playlist_porter.progress import ProgressEvent
-from playlist_porter.rate_limit import AuthenticationFailure, ValidationFailure
+from playlist_porter.rate_limit import (
+    AdaptiveRequestPacer,
+    AuthenticationFailure,
+    BackoffConfig,
+    RetryBudgetExceeded,
+    SpotifyRateLimitPolicy,
+    ValidationFailure,
+)
 
 
 class FakeSpotifyClient:
@@ -180,7 +187,11 @@ def test_spotify_oauth_auth_supports_search(monkeypatch) -> None:
     assert created_auth_managers[0].client_id == "client-id"
     assert created_auth_managers[0].client_secret == "client-secret"
     assert created_auth_managers[0].redirect_uri == "http://127.0.0.1:8888/callback"
-    assert created_client_options[0] == {"retries": 0, "status_retries": 0}
+    assert created_client_options[0] == {
+        "requests_session": False,
+        "retries": 0,
+        "status_retries": 0,
+    }
 
 
 def test_spotify_oauth_auth_uses_oauth_for_reads(monkeypatch) -> None:
@@ -355,6 +366,15 @@ def test_spotify_search_returns_ranked_candidates() -> None:
     assert candidates[0].evidence["spotify_popularity"] == 80
 
 
+def test_spotify_adapter_default_search_pacing_uses_rolling_window_limiter() -> None:
+    adapter = SpotifyAdapter(client=FakeSpotifyClient())
+
+    assert adapter.rate_limit_policy.search_pacer is None
+    assert adapter.rate_limit_policy.limiter is not None
+    assert adapter.rate_limit_policy.limiter.max_requests == 90
+    assert adapter.rate_limit_policy.limiter.window_seconds == 30
+
+
 def test_spotify_search_marks_restricted_tracks_unavailable() -> None:
     adapter = SpotifyAdapter(client=FakeSpotifyClient())
 
@@ -363,6 +383,74 @@ def test_spotify_search_marks_restricted_tracks_unavailable() -> None:
     assert candidates[0].unavailable_reason is UnavailableReason.REGION_UNAVAILABLE
     assert candidates[0].evidence["spotify_is_playable"] is False
     assert candidates[0].evidence["spotify_restriction_reason"] == "market"
+
+
+def test_spotify_search_preserves_raw_429_retry_after() -> None:
+    class RateLimitedSearchClient(FakeSpotifyClient):
+        def search(self, q, type, limit):
+            del q, type, limit
+            raise SpotifyException(
+                429,
+                -1,
+                "https://api.spotify.com/v1/search:\n rate/request limit",
+                headers={"Retry-After": "12"},
+            )
+
+    sleeps: list[float] = []
+    policy = SpotifyRateLimitPolicy(
+        search_pacer=AdaptiveRequestPacer(
+            baseline_interval_seconds=0,
+            throttled_interval_seconds=0,
+            sleep=sleeps.append,
+        ),
+        backoff=BackoffConfig(max_attempts=4, max_seconds=5),
+        sleep=sleeps.append,
+        random=lambda: 0.0,
+    )
+    adapter = SpotifyAdapter(client=RateLimitedSearchClient(), rate_limit_policy=policy)
+
+    with pytest.raises(RetryBudgetExceeded) as exc_info:
+        adapter.search_tracks("alpha artist")
+
+    assert exc_info.value.retry_after_seconds == 12
+    assert sleeps == []
+
+
+def test_spotify_search_parses_wrapped_retry_after_text_without_extra_retries() -> None:
+    class WrappedRateLimitedSearchClient(FakeSpotifyClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.search_calls = 0
+
+        def search(self, q, type, limit):
+            del q, type, limit
+            self.search_calls += 1
+            raise SpotifyException(
+                429,
+                -1,
+                "Retry will occur after: 85699 s\nMax Retries reached",
+            )
+
+    client = WrappedRateLimitedSearchClient()
+    sleeps: list[float] = []
+    policy = SpotifyRateLimitPolicy(
+        search_pacer=AdaptiveRequestPacer(
+            baseline_interval_seconds=0,
+            throttled_interval_seconds=0,
+            sleep=sleeps.append,
+        ),
+        backoff=BackoffConfig(max_attempts=4, max_seconds=30),
+        sleep=sleeps.append,
+        random=lambda: 0.0,
+    )
+    adapter = SpotifyAdapter(client=client, rate_limit_policy=policy)
+
+    with pytest.raises(RetryBudgetExceeded) as exc_info:
+        adapter.search_tracks("alpha artist")
+
+    assert exc_info.value.retry_after_seconds == 85699
+    assert client.search_calls == 1
+    assert sleeps == []
 
 
 def test_spotify_search_scores_protect_candidate_truncation() -> None:
