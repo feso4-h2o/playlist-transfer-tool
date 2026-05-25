@@ -132,6 +132,54 @@ def test_missing_destination_track_becomes_not_found_with_reason_code() -> None:
     assert decision.candidates == []
 
 
+def test_alias_shaped_candidate_moves_to_review_bucket() -> None:
+    source = _track(
+        "Red Bean",
+        "Faye Wong",
+        duration=240,
+        album="Singing Tour",
+    ).model_copy(update={"release_year": 1998})
+    candidate = TrackCandidate(
+        track=_track(
+            "Red Bean",
+            "\u738b\u83f2",
+            track_id="dest-red-bean",
+            duration=240,
+            album="Singing Tour",
+        ).model_copy(update={"release_year": 1998}),
+        score=0.0,
+        rank=1,
+    )
+
+    decision = decide_match(source, [candidate])
+
+    assert decision.status is MatchStatus.NEEDS_REVIEW
+    assert decision.selected_candidate is None
+    assert decision.score == pytest.approx(0.658)
+    assert decision.score < 0.72
+    assert decision.reason_codes == [UnavailableReason.ARTIST_MISMATCH]
+    assert decision.evidence["title_score"] == 1.0
+    assert decision.evidence["primary_artist_score"] == 0.0
+
+
+def test_alias_shaped_candidate_below_medium_threshold_stays_not_found() -> None:
+    source = _track("Red Bean", "Faye Wong", duration=240)
+    candidate = TrackCandidate(
+        track=_track("Red Bean", "\u738b\u83f2", track_id="dest-red-bean", duration=240),
+        score=0.0,
+        rank=1,
+    )
+
+    decision = decide_match(source, [candidate])
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert decision.score == pytest.approx(0.646)
+    assert decision.reason_codes == [
+        UnavailableReason.LOW_CONFIDENCE,
+        UnavailableReason.ARTIST_MISMATCH,
+    ]
+
+
 def test_matching_stops_searching_after_high_confidence_result() -> None:
     source = _track("Song", duration=180)
     adapter = CountingMockAdapter(catalog=[_track("Song", track_id="dest-1", duration=180)])
