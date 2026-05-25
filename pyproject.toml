@@ -15,19 +15,17 @@ dependencies = [
     "qqmusic-api-python>=0.0.4",
     "rapidfuzz>=3.14.0",
     "requests>=2.32.0",
-    "requests-ratelimiter>=0.7.0",
     "rich>=14.0.0",
     "spotipy>=2.25.0",
     "sqlalchemy>=2.0.0",
-    "tenacity>=9.0.0",
 ]
 
 [dependency-groups]
 dev = [
+    "anyio>=4.0.0",
     "pytest>=8.0.0",
     "pytest-cov>=7.0.0",
     "ruff>=0.14.0",
-    "vcrpy>=7.0.0",
 ]
 
 [project.scripts]

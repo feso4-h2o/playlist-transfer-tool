@@ -16,11 +16,9 @@ def test_planned_runtime_dependencies_import() -> None:
         "qqmusic_api",
         "rapidfuzz",
         "requests",
-        "requests_ratelimiter",
         "rich",
         "spotipy",
         "sqlalchemy",
-        "tenacity",
     ]
 
     for module in modules:
@@ -29,10 +27,10 @@ def test_planned_runtime_dependencies_import() -> None:
 
 def test_planned_dev_dependencies_import() -> None:
     modules = [
+        "anyio",
         "pytest",
         "pytest_cov",
         "ruff",
-        "vcr",
     ]
 
     for module in modules:

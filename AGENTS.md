@@ -2,13 +2,13 @@
 
 ## Maintenance Snapshot
 
-Last checked against commit `d290454` on 2026-05-25.
+Last checked against commit `2b7b0f4` on 2026-05-25.
 
 ## Project Structure & Module Organization
 
 This is a Python 3.12 CLI package for one-way Spotify/QQ Music playlist transfer. Source lives in `src/playlist_porter/`; `cli.py` exposes `playlist-porter`, and `workflow.py` coordinates matching, review, writes, and reports.
 
-Key packages: `platforms/` adapters, `matching/`, `persistence/`, `rate_limit/`, and `review/`. Tests live in `tests/unit/`; sample metadata lives in `fixtures/`.
+Key packages: `platforms/` adapters, `matching/`, `persistence/`, `rate_limit/`, and `review/`. Tests are split between isolated `tests/unit/` coverage and deterministic local `tests/integration/` coverage; sample metadata lives in `fixtures/`.
 
 ## Build, Test, and Development Commands
 
@@ -41,9 +41,9 @@ Follow Ruff settings in `pyproject.toml`: Python 3.12, 100-character lines, rule
 
 ## Testing Guidelines
 
-Tests use pytest with strict markers and strict config. Add focused unit tests under `tests/unit/test_<area>.py`, named `test_<expected_behavior>()`. Cover normalization, matching, persistence, CLI workflow, writes/resume behavior, fixtures, and adapters.
+Tests use pytest with strict markers and strict config. Add isolated logic/component tests under `tests/unit/test_<area>.py`, and local multi-component tests under `tests/integration/test_<area>.py`. Integration tests may use temp files, SQLite, mock adapters, replay fixtures, CLI workflow, reports, and scripts, but they must remain deterministic and credential-free.
 
-Unit tests must not require live network access. Live fixture refreshes require opt-in, such as `RUN_LIVE_SPOTIFY_TESTS=1` or `RUN_LIVE_QQMUSIC_TESTS=1`, and must scrub credentials, cookies, private IDs, and sensitive headers.
+No default test may require live network access. Live fixture refreshes require opt-in, such as `RUN_LIVE_SPOTIFY_TESTS=1` or `RUN_LIVE_QQMUSIC_TESTS=1`, and must scrub credentials, cookies, private IDs, and sensitive headers.
 
 ## Commit & Pull Request Guidelines
 
@@ -54,3 +54,5 @@ PRs should summarize changes, validation, and related issues.
 ## Security & Configuration Tips
 
 Do not commit credentials, tokens, QQ Music cookies, databases, reports, caches, or local agent notes. Spotify values belong in `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `SPOTIFY_REDIRECT_URI`, and `SPOTIFY_SCOPES`; QQ Music credentials belong in local JSON referenced by `QQMUSIC_CREDENTIAL_PATH`. Local config, state, and report files should stay ignored.
+
+Keep direct dependencies in `pyproject.toml` aligned with real imports. Runtime imports belong in `[project].dependencies`; test/script-only imports such as `anyio` belong in the dev dependency group, with `uv.lock` updated.
