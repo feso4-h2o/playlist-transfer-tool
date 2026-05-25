@@ -22,13 +22,24 @@ QQ Music session failures are treated as non-retryable.
 - Rerun the same command; SQLite state lets the transfer continue from saved
   progress.
 
-## Rate Limit Pause
+## Rate Limit Or Cooldown Pause
 
-Spotify `429` responses honor `Retry-After` before exponential fallback. QQ
-Music uses conservative pacing and a circuit breaker for repeated failures.
+Large live `match` runs persist completed decisions incrementally. Spotify
+`429` responses preserve provider cooldown details, QQ Music uses conservative
+pacing and a circuit breaker for repeated failures, and Spotify temporary server
+failure clusters pause with a shorter suggested wait.
 
-- Wait before retrying if the service is throttling.
-- Rerun the same transfer command after the pause.
+- Keep the printed `run id`; the CLI also writes it back to `run_id` in the
+  config file.
+- Leave `commands.match.restart` as `false`.
+- Rerun the printed `playlist-porter match --config ...` command after the
+  pause to match the rest of the playlist.
+- For Spotify rate-limit or cooldown pauses, wait 24 hours before resuming when
+  practical to reduce the chance of another provider limit.
+- QQ Music rate limits are usually more forgiving, but large destination
+  matches still use an internal fresh-search budget. If the budget pauses the
+  run, resume matching later instead of forcing the rest of a large playlist
+  into the same invocation.
 - If QQ Music opens the circuit breaker repeatedly, refresh credentials and try
   a smaller playlist first.
 
