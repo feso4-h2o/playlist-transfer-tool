@@ -2,7 +2,7 @@
 
 ## Maintenance Snapshot
 
-Last checked against commit `4375553` on 2026-05-20.
+Last checked against commit `d290454` on 2026-05-25.
 
 ## Project Structure & Module Organization
 
@@ -25,6 +25,15 @@ Use `uv` locally.
 Local Git commands need the repository-scoped safe-directory flag. Use `git -c safe.directory=D:/GitHub/Projects/playlist-transfer-tool ...` for status, branch, log, diff, push, and worktree commands.
 
 For PR publishing, use local `git`/`gh`; prefer `gh pr create --base main --head <branch> --title "<title>" --body "<body>"`.
+
+Large live `match` runs are designed to pause and resume rather than push
+through provider cooldowns. When resuming a paused run, keep
+`commands.match.restart` as `false` so persisted decisions and cached
+destination searches are reused. Spotify cooldown pauses should recommend
+waiting 24 hours when practical; QQ Music limits are usually more forgiving,
+but the internal fresh-search budget still applies for large playlists. Do not
+expose query budgets, pacing, or retry thresholds as config or CLI fields
+unless a later issue explicitly changes that contract.
 
 ## Coding Style & Naming Conventions
 
