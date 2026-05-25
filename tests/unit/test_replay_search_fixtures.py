@@ -6,7 +6,7 @@ import pytest
 
 from playlist_porter.matching.candidates import match_track
 from playlist_porter.matching.status import MatchStatus, UnavailableReason
-from playlist_porter.models import MatchDecision, UniversalTrack
+from playlist_porter.models import MatchDecision, TrackCandidate, UniversalTrack
 from playlist_porter.platforms.mock import MockAdapter
 
 
@@ -191,3 +191,166 @@ def test_qqmusic_replay_fixture_covers_translated_artist_name_mismatch_candidate
     ]
     assert decision.candidates[0].track.platform_track_id == "650091207:1"
     assert decision.candidates[0].evidence["reason_codes"] == "artist_mismatch"
+
+
+def test_adaptive_replay_second_artist_query_can_improve_candidate_selection() -> None:
+    source = UniversalTrack(
+        title="Say So (feat. Nicki Minaj) - Original Version",
+        artists=["Doja Cat", "Nicki Minaj"],
+        platform="spotify",
+        platform_track_id="source-say-so",
+        duration_seconds=206,
+    )
+    first_query = "say so original version doja cat"
+    second_query = "say so original version doja cat nicki minaj"
+    adapter = RecordingReplayAdapter(
+        [
+            _replay_result(
+                first_query,
+                [
+                    _candidate_record(
+                        first_query,
+                        "Say Goodbye",
+                        ["Unrelated Artist"],
+                        "qq-low",
+                        duration_seconds=260,
+                    )
+                ],
+            ),
+            _replay_result(
+                second_query,
+                [
+                    _candidate_record(
+                        second_query,
+                        "Say So (Original Version)",
+                        ["Doja Cat", "Nicki Minaj"],
+                        "qq-target",
+                        duration_seconds=206,
+                    )
+                ],
+            ),
+        ]
+    )
+
+    first_query_decision = match_track(
+        source,
+        adapter,
+        query_strategy="adaptive",
+        max_queries_per_track=1,
+    )
+    adapter.search_queries.clear()
+
+    adaptive_decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert first_query_decision.selected_candidate is None
+    assert adaptive_decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert adaptive_decision.selected_candidate is not None
+    assert adaptive_decision.selected_candidate.track.platform_track_id == "qq-target"
+    assert adaptive_decision.score is not None
+    assert first_query_decision.score is not None
+    assert adaptive_decision.score > first_query_decision.score
+    assert adapter.search_queries == [first_query, second_query]
+
+
+def test_adaptive_replay_high_confidence_first_query_skips_second_artist_query() -> None:
+    source = UniversalTrack(
+        title="Deja Vu",
+        artists=["Post Malone", "Justin Bieber"],
+        platform="qqmusic",
+        platform_track_id="source-deja-vu",
+        duration_seconds=234,
+    )
+    first_query = "deja vu post malone"
+    second_query = "deja vu post malone justin bieber"
+    adapter = RecordingReplayAdapter(
+        [
+            _replay_result(
+                first_query,
+                [
+                    _candidate_record(
+                        first_query,
+                        "Deja Vu",
+                        ["Post Malone"],
+                        "spotify-good-enough",
+                        platform="spotify",
+                        duration_seconds=234,
+                    )
+                ],
+            ),
+            _replay_result(
+                second_query,
+                [
+                    _candidate_record(
+                        second_query,
+                        "Deja Vu",
+                        ["Post Malone", "Justin Bieber"],
+                        "spotify-more-complete",
+                        platform="spotify",
+                        duration_seconds=234,
+                    )
+                ],
+            ),
+        ]
+    )
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert decision.selected_candidate is not None
+    assert decision.selected_candidate.track.platform_track_id == "spotify-good-enough"
+    assert adapter.search_queries == [first_query]
+
+
+class RecordingReplayAdapter(MockAdapter):
+    def __init__(self, search_result_entries: list[dict[str, object]]) -> None:
+        super().__init__(search_result_entries=search_result_entries)
+        self.search_queries: list[str] = []
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
+        self.search_queries.append(query)
+        return super().search_tracks(query, limit=limit)
+
+
+def _replay_result(
+    query: str,
+    candidates: list[dict[str, object]],
+) -> dict[str, object]:
+    return {
+        "source_track": {},
+        "decision": {},
+        "candidates": candidates,
+        "query": query,
+    }
+
+
+def _candidate_record(
+    query: str,
+    title: str,
+    artists: list[str],
+    track_id: str,
+    *,
+    platform: str = "qqmusic",
+    duration_seconds: int,
+) -> dict[str, object]:
+    return {
+        "query": query,
+        "rank": 1,
+        "score": 0.998,
+        "evidence": {
+            "search_rank": 1,
+            f"{platform}_capability": "replay",
+        },
+        "track": {
+            "id": track_id,
+            "platform_track_id": track_id,
+            "platform": platform,
+            "title": title,
+            "artists": artists,
+            "duration_seconds": duration_seconds,
+            "album": None,
+            "isrc": None,
+            "release_date": None,
+            "release_year": None,
+            "explicit": None,
+        },
+    }
