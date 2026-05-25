@@ -5,6 +5,7 @@ import pytest
 from playlist_porter.matching.candidates import (
     FreshSearchBudget,
     FreshSearchBudgetExceeded,
+    build_adaptive_search_queries,
     build_search_queries,
     match_playlist,
     match_track,
@@ -19,6 +20,7 @@ def _track(
     title: str,
     artist: str = "Artist",
     *,
+    artists: list[str] | None = None,
     track_id: str | None = None,
     isrc: str | None = None,
     duration: int = 180,
@@ -26,7 +28,7 @@ def _track(
 ) -> UniversalTrack:
     return UniversalTrack(
         title=title,
-        artists=[artist],
+        artists=artists or [artist],
         platform="mock",
         platform_track_id=track_id,
         isrc=isrc,
@@ -138,6 +140,215 @@ def test_matching_stops_searching_after_high_confidence_result() -> None:
 
     assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
     assert adapter.search_queries == ["song artist"]
+
+
+def test_adaptive_matching_uses_one_query_for_normal_tracks() -> None:
+    source = _track("Song", duration=180)
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == ["song artist"]
+
+
+def test_adaptive_matching_queries_version_tags_first_then_broad_fallback() -> None:
+    source = _track("Oh Girl (Remastered 2022)", duration=180)
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == ["oh girl remaster artist", "oh girl artist"]
+
+
+def test_adaptive_matching_uses_versioned_broad_fallback_for_probe_regression() -> None:
+    source = _track(
+        "Save Your Tears (Remix) (with Ariana Grande) - Bonus Track",
+        "The Weeknd",
+        duration=180,
+    )
+    adapter = QueryMapAdapter(
+        {
+            "save your tears bonus track remix the weeknd": [],
+            "save your tears bonus track the weeknd": [
+                _track(
+                    "Save Your Tears (Remix)",
+                    artists=["The Weeknd", "Ariana Grande"],
+                    track_id="dest-1",
+                    duration=180,
+                )
+            ],
+        }
+    )
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert decision.selected_candidate is not None
+    assert decision.selected_candidate.track.platform_track_id == "dest-1"
+    assert adapter.search_queries == [
+        "save your tears bonus track remix the weeknd",
+        "save your tears bonus track the weeknd",
+    ]
+
+
+def test_adaptive_matching_stops_versioned_fallback_after_high_confidence() -> None:
+    source = _track("Oh Girl (Remastered 2022)", duration=180)
+    adapter = QueryMapAdapter(
+        {
+            "oh girl remaster artist": [
+                _track("Oh Girl (Remastered 2022)", track_id="dest-1", duration=180)
+            ],
+        }
+    )
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert adapter.search_queries == ["oh girl remaster artist"]
+
+
+@pytest.mark.parametrize(
+    ("title", "artist", "expected_query"),
+    [
+        ("Apple Seed - Instrumental", "Sawano Hiroyuki", "apple seed instrumental sawano hiroyuki"),
+        ("Shots - Broiler Remix", "Imagine Dragons", "shots broiler remix imagine dragons"),
+        (
+            "Cold Little Heart - Radio Edit",
+            "Michael Kiwanuka",
+            "cold little heart radio edit michael kiwanuka",
+        ),
+        ("Long Live", "Taylor Swift", "long live taylor swift"),
+    ],
+)
+def test_adaptive_matching_does_not_duplicate_or_append_false_version_terms(
+    title: str,
+    artist: str,
+    expected_query: str,
+) -> None:
+    source = _track(title, artist, duration=180)
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == [expected_query]
+
+
+def test_adaptive_matching_uses_second_query_for_two_relevant_artists() -> None:
+    source = _track("Deja Vu", artists=["Post Malone", "Justin Bieber"], duration=180)
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == [
+        "deja vu post malone",
+        "deja vu post malone justin bieber",
+    ]
+
+
+def test_adaptive_matching_limits_second_query_to_two_artists() -> None:
+    source = _track(
+        "Collaborative Song",
+        artists=["Primary", "Second", "Third"],
+        duration=180,
+    )
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == [
+        "collaborative song primary",
+        "collaborative song primary second",
+    ]
+
+
+def test_adaptive_matching_prefers_detected_featured_artist() -> None:
+    source = _track(
+        "Deja Vu (feat. Justin Bieber)",
+        artists=["Post Malone", "Other Artist", "Justin Bieber"],
+        duration=180,
+    )
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == [
+        "deja vu post malone",
+        "deja vu post malone justin bieber",
+    ]
+
+
+def test_adaptive_matching_uses_full_title_for_descriptor_only_second_query() -> None:
+    source = _track("Anarchy Rainbow (From Splatoon 3)", duration=180)
+    adapter = CountingMockAdapter(catalog=[])
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.NOT_FOUND
+    assert adapter.search_queries == [
+        "anarchy rainbow artist",
+        "anarchy rainbow from splatoon 3 artist",
+    ]
+
+
+def test_adaptive_matching_stops_after_high_confidence_first_query() -> None:
+    source = _track("Deja Vu", artists=["Post Malone", "Justin Bieber"], duration=180)
+    adapter = CountingMockAdapter(
+        catalog=[
+            _track(
+                "Deja Vu",
+                artists=["Post Malone", "Justin Bieber"],
+                track_id="dest-1",
+                duration=180,
+            )
+        ]
+    )
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert adapter.search_queries == ["deja vu post malone"]
+
+
+def test_adaptive_matching_merges_second_query_candidates_for_scoring() -> None:
+    source = _track("Song", artists=["Artist", "Guest"], duration=180)
+    adapter = QueryMapAdapter(
+        {
+            "song artist": [_track("Song", "Wrong Artist", track_id="dest-1", duration=240)],
+            "song artist guest": [
+                _track("Song", artists=["Artist", "Guest"], track_id="dest-2", duration=180)
+            ],
+        }
+    )
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert decision.selected_candidate is not None
+    assert decision.selected_candidate.track.platform_track_id == "dest-2"
+    assert adapter.search_queries == ["song artist", "song artist guest"]
+
+
+def test_adaptive_matching_deduplicates_queries_in_priority_order() -> None:
+    source = _track("Song", artists=["Artist", "Artist"], duration=180)
+    adapter = QueryMapAdapter(
+        {
+            "song artist": [
+                _track("Song", artist="Artist", track_id="dest-1", duration=180)
+            ],
+        }
+    )
+
+    decision = match_track(source, adapter, query_strategy="adaptive")
+
+    assert decision.status is MatchStatus.METADATA_HIGH_CONFIDENCE
+    assert adapter.search_queries == ["song artist"]
+    assert build_adaptive_search_queries(source) == ("song artist",)
 
 
 def test_matching_limits_broadened_queries_when_no_candidate_is_found() -> None:
@@ -505,6 +716,20 @@ class CountingMockAdapter(MockAdapter):
     def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
         self.search_queries.append(query)
         return super().search_tracks(query, limit=limit)
+
+
+class QueryMapAdapter(MockAdapter):
+    def __init__(self, results: dict[str, list[UniversalTrack]]) -> None:
+        super().__init__(catalog=[])
+        self.results = results
+        self.search_queries: list[str] = []
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
+        self.search_queries.append(query)
+        return [
+            TrackCandidate(track=track, score=1.0, rank=rank, query=query)
+            for rank, track in enumerate(self.results.get(query, [])[:limit], start=1)
+        ]
 
 
 class InMemorySearchCache:

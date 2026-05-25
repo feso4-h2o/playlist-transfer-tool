@@ -907,7 +907,55 @@ def test_live_match_pauses_before_exceeding_fresh_search_budget_and_resumes(
     assert len(repo.load_match_decisions(resumed.transfer_run_id)) == 501
 
 
-def test_live_match_uses_one_query_per_track(tmp_path) -> None:
+def test_live_match_budget_counts_each_adaptive_fresh_search(tmp_path) -> None:
+    database_path = tmp_path / "transfer.sqlite"
+    destination = EmptyLiveSearchDestinationAdapter()
+
+    with pytest.raises(MatchRunPaused) as exc_info:
+        run_transfer_with_adapters(
+            DescriptorManyTrackSourceAdapter(track_count=251),
+            destination,
+            source_playlist_id="source-playlist",
+            dry_run=True,
+            database_path=database_path,
+            output_dir=tmp_path / "reports",
+        )
+
+    pause = exc_info.value
+    repo = TransferRepository(database_path)
+    assert pause.completed_count == 250
+    assert "fresh search budget" in pause.reason
+    assert len(destination.search_queries) == 500
+    assert len(repo.load_match_decisions(pause.transfer_run_id)) == 250
+
+
+def test_live_match_budget_pauses_before_versioned_fallback_when_exhausted(
+    tmp_path,
+) -> None:
+    database_path = tmp_path / "transfer.sqlite"
+    destination = EmptyLiveSearchDestinationAdapter()
+
+    with pytest.raises(MatchRunPaused) as exc_info:
+        run_transfer_with_adapters(
+            MixedBudgetSourceAdapter(),
+            destination,
+            source_playlist_id="source-playlist",
+            dry_run=True,
+            database_path=database_path,
+            output_dir=tmp_path / "reports",
+        )
+
+    pause = exc_info.value
+    repo = TransferRepository(database_path)
+    assert pause.completed_count == 250
+    assert "fresh search budget" in pause.reason
+    assert len(destination.search_queries) == 500
+    assert destination.search_queries[-1] == "versioned 250 live artist"
+    assert "versioned 250 artist" not in destination.search_queries
+    assert len(repo.load_match_decisions(pause.transfer_run_id)) == 250
+
+
+def test_live_match_uses_version_specific_query_then_broad_fallback(tmp_path) -> None:
     destination = EmptyLiveSearchDestinationAdapter()
 
     run_transfer_with_adapters(
@@ -919,7 +967,7 @@ def test_live_match_uses_one_query_per_track(tmp_path) -> None:
         output_dir=tmp_path / "reports",
     )
 
-    assert destination.search_queries == ["missing artist"]
+    assert destination.search_queries == ["missing live artist", "missing artist"]
 
 
 def test_phase8_write_resume_keeps_persisted_candidate_after_search_drift(tmp_path) -> None:
@@ -1372,6 +1420,96 @@ class ManyTrackSourceAdapter(BasePlatform):
                 )
                 for index in range(self.track_count)
             ],
+        )
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
+        del query, limit
+        return []
+
+    def create_playlist(self, name: str, description: str | None = None) -> str:
+        del name, description
+        return "unused"
+
+    def add_tracks(self, playlist_id: str, track_ids: list[str]) -> None:
+        del playlist_id, track_ids
+
+
+class DescriptorManyTrackSourceAdapter(BasePlatform):
+    platform_name = "static-source"
+    capabilities = PlatformCapabilities(supports_read=True)
+
+    def __init__(self, *, track_count: int) -> None:
+        self.track_count = track_count
+
+    def authenticate(self) -> None:
+        return None
+
+    def get_playlist(self, playlist_id_or_url: str) -> Playlist:
+        assert playlist_id_or_url == "source-playlist"
+        return Playlist(
+            name="Source",
+            platform="static-source",
+            platform_playlist_id="source-playlist",
+            tracks=[
+                UniversalTrack(
+                    internal_id=UUID(f"00000000-0000-0000-0001-{index + 1:012d}"),
+                    title=f"Track {index + 1} (From Game)",
+                    artists=["Artist"],
+                    platform="static-source",
+                    platform_track_id=f"source-descriptor-{index + 1}",
+                    duration_seconds=180,
+                )
+                for index in range(self.track_count)
+            ],
+        )
+
+    def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
+        del query, limit
+        return []
+
+    def create_playlist(self, name: str, description: str | None = None) -> str:
+        del name, description
+        return "unused"
+
+    def add_tracks(self, playlist_id: str, track_ids: list[str]) -> None:
+        del playlist_id, track_ids
+
+
+class MixedBudgetSourceAdapter(BasePlatform):
+    platform_name = "static-source"
+    capabilities = PlatformCapabilities(supports_read=True)
+
+    def authenticate(self) -> None:
+        return None
+
+    def get_playlist(self, playlist_id_or_url: str) -> Playlist:
+        assert playlist_id_or_url == "source-playlist"
+        tracks = [
+            UniversalTrack(
+                internal_id=UUID("00000000-0000-0000-0002-000000000001"),
+                title="Normal Track",
+                artists=["Artist"],
+                platform="static-source",
+                platform_track_id="source-normal-1",
+                duration_seconds=180,
+            )
+        ]
+        tracks.extend(
+            UniversalTrack(
+                internal_id=UUID(f"00000000-0000-0000-0002-{index + 2:012d}"),
+                title=f"Versioned {index + 1} (Live)",
+                artists=["Artist"],
+                platform="static-source",
+                platform_track_id=f"source-versioned-{index + 1}",
+                duration_seconds=180,
+            )
+            for index in range(250)
+        )
+        return Playlist(
+            name="Source",
+            platform="static-source",
+            platform_playlist_id="source-playlist",
+            tracks=tracks,
         )
 
     def search_tracks(self, query: str, limit: int = 10) -> list[TrackCandidate]:
