@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -95,6 +95,18 @@ class TransferRunRecord:
     metadata: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class CloneRunResult:
+    """Summary of one cloned transfer run."""
+
+    source_run_id: str
+    new_run_id: str
+    source_track_count: int
+    candidate_count: int
+    match_decision_count: int
+    user_override_count: int
+
+
 class TransferRepository:
     """SQLite-backed repository for transfer run state."""
 
@@ -179,6 +191,111 @@ class TransferRepository:
                 .values(destination_playlist_id=destination_playlist_id)
             )
         self.sync_metrics(str(transfer_run_id))
+
+    def clone_run_for_write_target(
+        self,
+        source_run_id: str | UUID,
+        *,
+        destination_target_type: str,
+        destination_playlist_id: str | None = None,
+        create_playlist: str | None = None,
+        new_run_id: str | UUID | None = None,
+    ) -> CloneRunResult:
+        """Clone match/review state from one run into a new write target run."""
+
+        source_id = str(source_run_id)
+        cloned_id = str(new_run_id or uuid4())
+        target_id = _optional_text(destination_playlist_id)
+        create_name = _optional_text(create_playlist)
+        clone_key = _clone_run_key(
+            source_id,
+            destination_target_type=destination_target_type,
+            destination_playlist_id=target_id,
+            create_playlist=create_name,
+        )
+        now = _datetime_to_text(_now())
+
+        with self.engine.begin() as connection:
+            source_run = connection.execute(
+                select(transfer_runs).where(transfer_runs.c.internal_id == source_id)
+            ).mappings().first()
+            if source_run is None:
+                raise ValueError(f"source transfer run not found: {source_id}")
+
+            existing = connection.execute(
+                select(transfer_runs.c.internal_id).where(transfer_runs.c.run_key == clone_key)
+            ).first()
+            if existing is not None:
+                raise ValueError(
+                    "clone already exists for source run and target: "
+                    f"{existing.internal_id}"
+                )
+
+            existing_id = connection.execute(
+                select(transfer_runs.c.internal_id).where(
+                    transfer_runs.c.internal_id == cloned_id
+                )
+            ).first()
+            if existing_id is not None:
+                raise ValueError(f"transfer run already exists: {cloned_id}")
+
+            metadata = _json_loads(source_run["metadata_json"], default={})
+            metadata["destination_target_type"] = destination_target_type
+            metadata["cloned_from_run_id"] = source_id
+            if create_name is None:
+                metadata.pop("create_playlist", None)
+            else:
+                metadata["create_playlist"] = create_name
+
+            connection.execute(
+                transfer_runs.insert().values(
+                    internal_id=cloned_id,
+                    run_key=clone_key,
+                    source_platform=source_run["source_platform"],
+                    destination_platform=source_run["destination_platform"],
+                    source_playlist_id=source_run["source_playlist_id"],
+                    source_playlist_name=source_run["source_playlist_name"],
+                    destination_playlist_id=target_id,
+                    dry_run=source_run["dry_run"],
+                    started_at=now,
+                    completed_at=None,
+                    metadata_json=_json_dumps(metadata),
+                )
+            )
+
+            copied_counts = {
+                "source_track_count": self._copy_run_rows(
+                    connection,
+                    source_tracks,
+                    source_id,
+                    cloned_id,
+                ),
+                "candidate_count": self._copy_run_rows(
+                    connection,
+                    candidate_tracks,
+                    source_id,
+                    cloned_id,
+                ),
+                "match_decision_count": self._copy_run_rows(
+                    connection,
+                    match_decisions,
+                    source_id,
+                    cloned_id,
+                ),
+                "user_override_count": self._copy_run_rows(
+                    connection,
+                    user_overrides,
+                    source_id,
+                    cloned_id,
+                ),
+            }
+
+        self.sync_metrics(cloned_id)
+        return CloneRunResult(
+            source_run_id=source_id,
+            new_run_id=cloned_id,
+            **copied_counts,
+        )
 
     def prune_transfer_state(
         self,
@@ -891,6 +1008,30 @@ class TransferRepository:
             ).mappings().one()
         return _source_track_from_row(row)
 
+    def _copy_run_rows(
+        self,
+        connection: Connection,
+        table: Any,
+        source_run_id: str,
+        destination_run_id: str,
+    ) -> int:
+        rows = list(
+            connection.execute(
+                select(table).where(table.c.transfer_run_id == source_run_id)
+            ).mappings()
+        )
+        copied_count = 0
+        for row in rows:
+            values = {
+                key: value
+                for key, value in row.items()
+                if key != "id"
+            }
+            values["transfer_run_id"] = destination_run_id
+            connection.execute(table.insert().values(values))
+            copied_count += 1
+        return copied_count
+
     def _record_write_step(
         self,
         transfer_run_id: str | UUID,
@@ -1190,6 +1331,26 @@ def _new_run_key(run: TransferRun) -> str:
     return f"{_default_run_key(run)}|run:{run.internal_id}"
 
 
+def _clone_run_key(
+    source_run_id: str,
+    *,
+    destination_target_type: str,
+    destination_playlist_id: str | None,
+    create_playlist: str | None,
+) -> str:
+    target_value = destination_playlist_id or ""
+    create_value = create_playlist or ""
+    return "|".join(
+        [
+            "clone",
+            source_run_id,
+            destination_target_type,
+            target_value,
+            create_value,
+        ]
+    )
+
+
 def _run_destination_target_type(metadata: dict[str, Any]) -> str:
     value = metadata.get("destination_target_type")
     if value is None:
@@ -1212,6 +1373,13 @@ def _json_loads(value: str | None, *, default: Any) -> Any:
     if value is None:
         return default
     return json.loads(value)
+
+
+def _optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
 
 
 def _now() -> datetime:
@@ -1240,6 +1408,7 @@ def _elapsed_seconds(run_row: RowMapping) -> float:
 
 
 __all__ = [
+    "CloneRunResult",
     "ResumeState",
     "TransferMetrics",
     "TransferRepository",
