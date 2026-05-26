@@ -35,9 +35,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"failed to load config or database: {exc}", file=sys.stderr)
         return 1
 
-    if (
-        config.destination_platform is not None
-        and config.destination_platform != source_run.destination_platform
+    if config.source_platform is not None and config.source_platform != source_run.source_platform:
+        print(
+            "config source_platform does not match source run source: "
+            f"{config.source_platform} != {source_run.source_platform}",
+            file=sys.stderr,
+        )
+        return 1
+
+    if config.destination_platform is not None and (
+        config.destination_platform != source_run.destination_platform
     ):
         print(
             "config destination_platform does not match source run destination: "
@@ -93,6 +100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             create_playlist=create_playlist,
         )
     except OSError as exc:
+        repository.delete_run(result.new_run_id)
         print(f"failed to write cloned config: {exc}", file=sys.stderr)
         return 1
 

@@ -178,6 +178,15 @@ def _run_completed_at(database_path: Path, run_id: str) -> str | None:
     return row[0]
 
 
+def _replace_config_value(config_path: Path, key: str, value: str) -> None:
+    payload = json.loads(config_path.read_text(encoding="utf-8"))
+    payload[key] = value
+    config_path.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 def test_clone_run_to_existing_playlist_copies_review_state_and_resets_writes(
     tmp_path,
     capsys,
@@ -255,6 +264,55 @@ def test_clone_run_to_existing_playlist_copies_review_state_and_resets_writes(
         destination_playlist_id="new-playlist",
     )
     assert write_result.written_count == 2
+
+
+def test_clone_run_rejects_source_platform_mismatch_before_cloning(tmp_path, capsys) -> None:
+    module = _load_script_module()
+    config, source_run_id = _seed_reviewed_run(tmp_path)
+    config_path = tmp_path / "cli-config.json"
+    _write_config(config_path, config)
+    _replace_config_value(config_path, "source_platform", "spotify")
+
+    exit_code = module.main(
+        [
+            "--config",
+            str(config_path),
+            "--source-run-id",
+            source_run_id,
+            "--destination-playlist-id",
+            "new-playlist",
+        ]
+    )
+
+    assert exit_code == 1
+    assert "config source_platform does not match" in capsys.readouterr().err
+    assert _count_rows(config.database_path, "transfer_runs") == 1
+
+
+def test_clone_run_removes_database_clone_when_config_write_fails(tmp_path, capsys) -> None:
+    module = _load_script_module()
+    config, source_run_id = _seed_reviewed_run(tmp_path)
+    config_path = tmp_path / "cli-config.json"
+    _write_config(config_path, config)
+    blocking_file = tmp_path / "not-a-directory"
+    blocking_file.write_text("blocked", encoding="utf-8")
+
+    exit_code = module.main(
+        [
+            "--config",
+            str(config_path),
+            "--source-run-id",
+            source_run_id,
+            "--destination-playlist-id",
+            "new-playlist",
+            "--output-config",
+            str(blocking_file / "clone.json"),
+        ]
+    )
+
+    assert exit_code == 1
+    assert "failed to write cloned config" in capsys.readouterr().err
+    assert _count_rows(config.database_path, "transfer_runs") == 1
 
 
 def test_clone_run_with_deferred_create_playlist_updates_config_and_metadata(

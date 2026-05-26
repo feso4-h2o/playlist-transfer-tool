@@ -192,6 +192,17 @@ class TransferRepository:
             )
         self.sync_metrics(str(transfer_run_id))
 
+    def delete_run(self, transfer_run_id: str | UUID) -> bool:
+        """Delete one transfer run and dependent rows."""
+
+        with self.engine.begin() as connection:
+            result = connection.execute(
+                delete(transfer_runs).where(
+                    transfer_runs.c.internal_id == str(transfer_run_id)
+                )
+            )
+        return bool(result.rowcount)
+
     def clone_run_for_write_target(
         self,
         source_run_id: str | UUID,
