@@ -159,6 +159,71 @@ the resolved run ID back to top-level `run_id` after success. `review`, `write`,
 and `export-report` load that persisted run and validate that it matches the
 configured source and destination platforms.
 
+## Retargeting A Reviewed Run
+
+Use `scripts/clone_run_for_write_target.py` when a run has already been matched
+and reviewed, but the approved matches need to be written to a different
+destination target. The script is offline-only: it does not authenticate, create
+playlists, validate ownership, check writability, or write tracks. It clones the
+local persisted source tracks, candidates, match decisions, and review overrides
+into a new run, writes a cloned config with the new `run_id`, and leaves the
+original run and config unchanged.
+
+Clone to an existing destination playlist or songlist:
+
+```powershell
+uv run python scripts/clone_run_for_write_target.py --config cli-config.json --source-run-id <reviewed-run-id> --destination-playlist-id <new-destination-playlist-id>
+```
+
+Clone to a playlist that should be created later by the normal `write` command:
+
+```powershell
+uv run python scripts/clone_run_for_write_target.py --config cli-config.json --source-run-id <reviewed-run-id> --create-playlist "Retargeted Copy"
+```
+
+The script prints the new run ID, copied row counts, cloned config path, and the
+exact next command to run. Use that printed command to let the normal write flow
+perform live provider validation, playlist creation when requested, duplicate
+checks, resume checks, and writes:
+
+```powershell
+uv run playlist-porter write --config <cloned-config-path>
+```
+
+The write-target conflict rules are the same as `write`: choose either
+`--destination-playlist-id` or `--create-playlist`, not both; `create_playlist`
+is only valid for playlist targets; and provider-specific liked-songs target
+rules still apply.
+
+## Resetting Local Write Status
+
+Use `scripts/reset_write_status.py` only when you want to retry writes for the
+same run and destination target. It removes local write resume markers from
+`transfer_steps` by default: `write_track`, `write_skip_existing`, and
+`write_skip_resume`. It does not remove source tracks, candidates, match
+decisions, review overrides, or the run's destination target.
+
+Inspect what would be removed:
+
+```powershell
+uv run python scripts/reset_write_status.py --database state/playlist-porter.sqlite --run-id <run-id>
+```
+
+Apply the reset:
+
+```powershell
+uv run python scripts/reset_write_status.py --database state/playlist-porter.sqlite --run-id <run-id> --yes
+```
+
+The script is dry-run by default and requires `--yes` before it changes the
+database. It writes a timestamped `.bak` copy beside the database before
+deleting rows unless `--no-backup` is passed. After resetting, rerun the normal
+write command for the same config and run:
+
+```powershell
+uv run playlist-porter write --config cli-config.json
+```
+
 ## Resuming Paused Live Matches
 
 Live Spotify and QQ Music matching persists completed decisions during the
