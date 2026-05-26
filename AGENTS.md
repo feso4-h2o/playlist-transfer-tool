@@ -2,7 +2,7 @@
 
 ## Maintenance Snapshot
 
-Last checked against commit `2b7b0f4` on 2026-05-25.
+Last checked against commit `7982a3a` on 2026-05-26.
 
 ## Project Structure & Module Organization
 
@@ -34,6 +34,13 @@ waiting 24 hours when practical; QQ Music limits are usually more forgiving,
 but the internal fresh-search budget still applies for large playlists. Do not
 expose query budgets, pacing, or retry thresholds as config or CLI fields
 unless a later issue explicitly changes that contract.
+
+For reviewed runs that need a different write target, prefer
+`scripts/clone_run_for_write_target.py`. It is offline-only, clones persisted
+match/review state into a new run, writes a cloned config, and leaves provider
+validation and writes to the normal `playlist-porter write` command. For
+retrying writes to the same run and target, use `scripts/reset_write_status.py`
+instead; it clears local write markers but does not clone or retarget the run.
 
 ## Coding Style & Naming Conventions
 
