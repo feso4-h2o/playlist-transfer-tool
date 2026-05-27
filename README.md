@@ -1,5 +1,7 @@
 # Playlist Transfer Tool
 
+_EN | [中文](docs/zh/README.md)_
+
 Playlist Transfer Tool is a CLI-first Python package for one-way playlist
 transfers between Spotify and QQ Music. It reads a source playlist, searches the
 destination catalog, scores metadata-first candidates, lets you review uncertain

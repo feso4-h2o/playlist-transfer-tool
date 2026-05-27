@@ -1,5 +1,7 @@
 # Playlist Workflow
 
+_EN | [中文](zh/playlist-workflow.md)_
+
 Playlist Porter uses the same lifecycle for real platforms and mock fixture
 runs:
 
