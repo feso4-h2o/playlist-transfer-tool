@@ -11,6 +11,18 @@ uv run playlist-porter --version
 
 ## Quality Checks
 
+Run isolated unit tests:
+
+```powershell
+uv run pytest tests/unit
+```
+
+Run deterministic local integration tests:
+
+```powershell
+uv run pytest tests/integration
+```
+
 Run the full test suite:
 
 ```powershell
@@ -56,7 +68,10 @@ reports under `reports/`.
 
 ## VCR Cassettes
 
-Unit tests must not require live network access. If you add or update VCR.py
+Default tests must not require live network access. Unit tests belong under
+`tests/unit/` and should use fakes or isolated logic. Local integration tests
+belong under `tests/integration/` and may use temp files, SQLite, mock adapters,
+replay fixtures, CLI workflow, reports, and scripts. If you add or update VCR.py
 cassettes for Spotify or QQ Music read-only calls:
 
 - Require explicit opt-in environment variables such as

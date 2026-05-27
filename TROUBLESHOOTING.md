@@ -1,5 +1,7 @@
 # Troubleshooting
 
+_EN | [中文](docs/zh/troubleshooting.md)_
+
 ## Invalid Spotify OAuth
 
 Symptoms include missing credential preflight errors, browser callback failures,

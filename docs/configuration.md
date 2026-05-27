@@ -1,5 +1,7 @@
 # Configuration
 
+_EN | [中文](zh/configuration.md)_
+
 Playlist Porter separates local workflow configuration from credentials.
 
 `cli-config.json` owns local paths, workflow identity, platform direction, mock
