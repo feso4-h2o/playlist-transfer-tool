@@ -155,6 +155,20 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for development commands and fixture
 guidance. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common OAuth,
 credential, cooldown, and matching issues.
 
+## Future Roadmap
+
+Future development directions include:
+
+- **Web dashboard:** explore a local UI for easier large-playlist review,
+  transfer progress, reports, and workflow ergonomics after the CLI workflow
+  remains stable.
+- **AI-assisted matching:** explore opt-in assistance for difficult matching
+  cases, especially artist-name aliases, track-title aliases, transliterations,
+  remixes, live versions, covers, and near-identical candidates. Metadata-first
+  matching remains the default.
+
+Smaller fixes and follow-up tasks are tracked in the GitHub issue panel.
+
 ## License
 
 This project is licensed under GPL-3.0-or-later. QQ Music support relies on a
