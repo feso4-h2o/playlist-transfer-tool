@@ -1,21 +1,22 @@
 # Playlist Transfer Tool
 
 Playlist Transfer Tool is a CLI-first Python package for one-way playlist
-transfers between Spotify and QQ Music. It fetches a source playlist, searches
-the destination catalog, scores metadata-first matches, lets you review uncertain
-tracks, writes only approved matches, and exports the transfer outcome.
+transfers between Spotify and QQ Music. It reads a source playlist, searches the
+destination catalog, scores metadata-first candidates, lets you review uncertain
+matches, writes approved matches, and exports reports for later audit.
 
-The MVP is focused on Spotify <-> QQ Music personal playlist portability. It is
-not a continuous sync service, catalog scraper, hosted SaaS, or commercial
-distribution.
+The project is focused on personal playlist portability. It is not a continuous
+sync service, catalog scraper, hosted SaaS, or commercial distribution.
 
-## Status
+## Current Status
 
-The current CLI supports:
+The CLI currently supports:
 
-- Direction-aware `mock`, `spotify`, and `qqmusic` transfer orchestration.
-- Local mock matching and writes from JSON fixtures.
-- SQLite transfer state, resumable writes, review overrides, and reports.
+- Spotify -> QQ Music, QQ Music -> Spotify, and credential-free mock workflows.
+- Playlist and liked-songs style write targets where the provider supports them.
+- SQLite transfer state for resumable matching, review, writes, and reports.
+- Incremental large-playlist matching with provider cooldown and search-budget
+  pauses that can be resumed later.
 - Spotify OAuth through Spotipy.
 - QQ Music access through the unofficial `qqmusic-api-python` package.
 
@@ -23,18 +24,16 @@ QQ Music integration depends on reverse-engineered APIs and may break when QQ
 Music changes its behavior. Use this tool only with accounts and playlists you
 are allowed to access.
 
-## License
-
-This project is licensed under GPL-3.0-or-later. QQ Music support relies on a
-GPL-compatible dependency, so source availability and GPL obligations matter for
-any redistribution.
-
 ## Requirements
 
 - Python 3.12
 - `uv`
-- Spotify developer credentials for Spotify transfers
-- Local QQ Music credential JSON for QQ Music transfers
+- Spotify developer credentials when Spotify is used as source, destination, or
+  write target
+- QQ Music credential JSON for QQ Music writes
+
+QQ Music public reads and destination searches may run anonymously when allowed
+by config, but writes require a local credential JSON.
 
 Install dependencies:
 
@@ -48,48 +47,19 @@ Verify the CLI:
 uv run playlist-porter --version
 ```
 
-## Configuration
+## Quick Start
 
-Write a starter config:
+Create a local config:
 
 ```powershell
 uv run playlist-porter init-config --path cli-config.json
 ```
 
-The generated `cli-config.json` stores local paths, workflow state, platform
-behavior flags, mock fixture paths, and the small set of command defaults used
-by the transfer lifecycle. Spotify and QQ Music credentials are read from the
+Edit `cli-config.json` for the transfer direction, source playlist, database
+path, report output directory, and write target. Credentials are read from the
 process environment, not from `cli-config.json`.
 
-For local runs that need credentials, prefer loading them with `uv`:
-
-```powershell
-uv run --env-file .env playlist-porter match --config cli-config.json
-```
-
-See [docs/configuration.md](docs/configuration.md) for Spotify Developer
-Dashboard setup, `.env` values, and the optional QQ Music credential helper.
-
-Do not commit OAuth tokens, QQ Music cookies, credential JSON, SQLite databases,
-or generated reports.
-
-## Transfer Workflow
-
-Use the same lifecycle for Spotify, QQ Music, and mock fixture runs:
-
-1. `match`: read source tracks, search the destination, score candidates,
-   persist decisions, and export reports. Large live matches persist progress
-   incrementally and can be resumed if a provider cooldown or internal search
-   budget pauses the run.
-2. `review`: accept or reject uncertain matches from a persisted run.
-3. `write`: write approved matches from the reviewed run to the destination.
-4. `export-report`: regenerate reports for an existing run.
-
-With workflow state configured in `cli-config.json`, the lifecycle uses short
-commands. After `match` succeeds, the CLI writes the resolved run ID back to
-top-level `run_id` so the later steps naturally continue the same run. If
-Spotify credentials are stored in `.env`, load that file for `match` as well as
-`write`:
+Run the normal lifecycle:
 
 ```powershell
 uv run --env-file .env playlist-porter match --config cli-config.json
@@ -98,14 +68,95 @@ uv run --env-file .env playlist-porter write --config cli-config.json
 uv run playlist-porter export-report --config cli-config.json
 ```
 
-See [docs/playlist-workflow.md](docs/playlist-workflow.md) for Spotify -> QQ
-Music, QQ Music -> Spotify, mock fixture examples, `cli-config.json`
-examples, playlist identifier support, write-target choices, and report export
-details. Write targets can be normal playlists/songlists or account library
-targets such as Spotify Liked Songs and QQ Music “我喜欢”.
+If the command does not need Spotify or QQ Music write credentials, the
+`--env-file .env` part can be omitted.
+
+## Workflow
+
+Use the same command sequence for Spotify, QQ Music, and mock fixture runs:
+
+1. `match`: reads the source playlist, searches the destination, scores
+   candidates, persists decisions, and exports reports.
+2. `review`: accepts or rejects uncertain persisted matches.
+3. `write`: writes approved matches to the destination target.
+4. `export-report`: regenerates reports for an existing run.
+
+After `match` starts, the CLI writes the resolved run ID back to top-level
+`run_id` in the config file. Later commands use that run ID automatically.
+
+For large live matches, leave `commands.match.restart` as `false` when resuming
+a paused run. The next invocation skips persisted decisions, reuses cached
+destination searches, and continues the remaining tracks. Set `restart` to
+`true` only when intentionally starting a new match run.
+
+## Reports And Local State
+
+The CLI stores transfer state in SQLite at `database_path` and writes reports
+under `report_output_dir/<short-run-id>/`.
+
+Common generated reports include:
+
+- `summary-<HHMMSS>-<command>.<ext>`
+- `unavailable-<HHMMSS>-<command>.<ext>`
+
+Do not commit OAuth tokens, QQ Music cookies, credential JSON, SQLite databases,
+token caches, generated reports, or local logs.
+
+## Retargeting And Retry Utilities
+
+Use `scripts/clone_run_for_write_target.py` when a matched and reviewed run
+should be written to a different destination target. The script is offline-only:
+it clones local persisted match/review state into a new run, writes a cloned
+config, and leaves provider validation plus writes to the normal `write`
+command.
+
+Use `scripts/reset_write_status.py` only when retrying writes for the same run
+and destination target. It clears local write resume markers after creating a
+database backup by default.
+
+See [docs/playlist-workflow.md](docs/playlist-workflow.md) for detailed command
+examples, playlist identifier support, write targets, pause/resume behavior, and
+both utility scripts.
+
+## Configuration And Credentials
+
+See [docs/configuration.md](docs/configuration.md) for Spotify Developer
+Dashboard setup, `.env` values, Spotify token cache behavior, QQ Music
+credential setup, and the optional QQ Music credential helper.
+
+The starter config owns workflow identity and paths:
+
+- `database_path`
+- `report_output_dir`
+- `report_format`
+- `run_id`
+- `source_platform`
+- `destination_platform`
+- `commands.match`
+- `commands.write`
+
+CLI flags are reserved for command selection, config file selection, logging,
+`init-config` file management, and immediate review actions.
 
 ## Development
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for test, lint, mock transfer, and VCR
-cassette guidance. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common user
-and developer failures.
+Run linting and tests before opening a PR:
+
+```powershell
+uv run ruff check .
+uv run pytest
+```
+
+Fast isolated tests live under `tests/unit/`; deterministic local
+multi-component tests live under `tests/integration/`. No default test should
+require live Spotify or QQ Music access.
+
+See [DEVELOPMENT.md](DEVELOPMENT.md) for development commands and fixture
+guidance. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for common OAuth,
+credential, cooldown, and matching issues.
+
+## License
+
+This project is licensed under GPL-3.0-or-later. QQ Music support relies on a
+GPL-compatible dependency, so source availability and GPL obligations matter for
+any redistribution.
