@@ -96,6 +96,25 @@ class TransferRunRecord:
 
 
 @dataclass(frozen=True)
+class MatchResumeCandidate:
+    """Existing match run that may be relevant when config has no run id."""
+
+    transfer_run_id: str
+    source_platform: str
+    destination_platform: str
+    source_playlist_id: str | None
+    source_playlist_name: str | None
+    destination_target_type: str | None
+    destination_playlist_id: str | None
+    create_playlist_name: str | None
+    started_at: str
+    completed_at: str | None
+    updated_at: str | None
+    matched_track_count: int
+    source_track_count: int
+
+
+@dataclass(frozen=True)
 class CloneRunResult:
     """Summary of one cloned transfer run."""
 
@@ -156,6 +175,83 @@ class TransferRepository:
                 select(transfer_runs.c.internal_id).where(transfer_runs.c.run_key == run_key)
             ).first()
         return str(row.internal_id) if row is not None else None
+
+    def list_match_resume_candidates(
+        self,
+        *,
+        source_platform: str,
+        destination_platform: str,
+        source_playlist_id: str,
+        destination_target_type: str,
+        destination_playlist_id: str | None = None,
+    ) -> list[MatchResumeCandidate]:
+        """List existing dry-run match runs relevant to a missing run id."""
+
+        matched_count = (
+            select(func.count(match_decisions.c.id))
+            .where(match_decisions.c.transfer_run_id == transfer_runs.c.internal_id)
+            .scalar_subquery()
+        )
+        source_count = (
+            select(func.count(source_tracks.c.id))
+            .where(source_tracks.c.transfer_run_id == transfer_runs.c.internal_id)
+            .scalar_subquery()
+        )
+        query = (
+            select(
+                transfer_runs,
+                transfer_metrics.c.updated_at.label("metrics_updated_at"),
+                matched_count.label("matched_track_count"),
+                source_count.label("source_track_count"),
+            )
+            .select_from(
+                transfer_runs.outerjoin(
+                    transfer_metrics,
+                    transfer_metrics.c.transfer_run_id == transfer_runs.c.internal_id,
+                )
+            )
+            .where(transfer_runs.c.dry_run.is_(True))
+            .where(transfer_runs.c.source_platform == source_platform)
+            .where(transfer_runs.c.destination_platform == destination_platform)
+            .where(transfer_runs.c.source_playlist_id == source_playlist_id)
+            .order_by(transfer_runs.c.started_at.desc())
+        )
+        if destination_playlist_id is not None:
+            query = query.where(
+                transfer_runs.c.destination_playlist_id == destination_playlist_id
+            )
+
+        candidates: list[MatchResumeCandidate] = []
+        with self.engine.connect() as connection:
+            rows = connection.execute(query).mappings()
+            for row in rows:
+                metadata = _json_loads(row["metadata_json"], default={})
+                stored_target_type = _metadata_destination_target_type(metadata)
+                if (
+                    stored_target_type is not None
+                    and stored_target_type != destination_target_type
+                ):
+                    continue
+                candidates.append(
+                    MatchResumeCandidate(
+                        transfer_run_id=row["internal_id"],
+                        source_platform=row["source_platform"],
+                        destination_platform=row["destination_platform"],
+                        source_playlist_id=row["source_playlist_id"],
+                        source_playlist_name=row["source_playlist_name"],
+                        destination_target_type=stored_target_type,
+                        destination_playlist_id=row["destination_playlist_id"],
+                        create_playlist_name=_optional_text(
+                            metadata.get("create_playlist")
+                        ),
+                        started_at=row["started_at"],
+                        completed_at=row["completed_at"],
+                        updated_at=row["metrics_updated_at"],
+                        matched_track_count=int(row["matched_track_count"] or 0),
+                        source_track_count=int(row["source_track_count"] or 0),
+                    )
+                )
+        return candidates
 
     def load_run(self, transfer_run_id: str | UUID) -> TransferRunRecord:
         """Load stored transfer run metadata."""
@@ -1369,6 +1465,14 @@ def _run_destination_target_type(metadata: dict[str, Any]) -> str:
     return str(value).strip() or "playlist"
 
 
+def _metadata_destination_target_type(metadata: dict[str, Any]) -> str | None:
+    value = metadata.get("destination_target_type")
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _count(connection: Connection, table: Any, whereclause: Any) -> int:
     count = connection.execute(
         select(func.count()).select_from(table).where(whereclause)
@@ -1420,6 +1524,7 @@ def _elapsed_seconds(run_row: RowMapping) -> float:
 
 __all__ = [
     "CloneRunResult",
+    "MatchResumeCandidate",
     "ResumeState",
     "TransferMetrics",
     "TransferRepository",

@@ -11,6 +11,7 @@ from typing import Literal
 from loguru import logger
 from rich.console import Console
 from rich.table import Table
+from sqlalchemy.exc import NoResultFound
 
 from playlist_porter.config import PorterConfig, SpotifyConfig
 from playlist_porter.config_validation import validate_write_target_config
@@ -260,6 +261,7 @@ def run_transfer(
     output_dir: str | Path | None = None,
     output_format: str | None = None,
     restart: bool = False,
+    resume_run_id: str | None = None,
     destination_playlist_id: str | None = None,
     create_playlist_name: str | None = None,
     destination_target_type: str = "playlist",
@@ -292,6 +294,7 @@ def run_transfer(
         output_dir=output_dir or config.report_output_dir,
         output_format=output_format or config.report_format,
         restart=restart,
+        resume_run_id=resume_run_id,
         destination_playlist_id=destination_playlist_id,
         create_playlist_name=create_playlist_name,
         destination_target_type=destination_target_type,
@@ -446,6 +449,7 @@ def run_transfer_with_adapters(
     output_dir: str | Path,
     output_format: str = "json",
     restart: bool = False,
+    resume_run_id: str | None = None,
     destination_playlist_id: str | None = None,
     create_playlist_name: str | None = None,
     destination_target_type: str = "playlist",
@@ -516,6 +520,21 @@ def run_transfer_with_adapters(
         transfer_run_id = repository.create_run(run)
         created = True
         logger.info("transfer run created", run_id=transfer_run_id, restart=True)
+    elif resume_run_id is not None:
+        transfer_run_id = _validate_resume_run(
+            repository,
+            resume_run_id,
+            run,
+            destination_target_type=destination_target_type,
+        )
+        created = False
+        logger.info("transfer run resumed from configured run id", run_id=transfer_run_id)
+        if dry_run:
+            logger.info("pruning stale dry-run transfer state", run_id=transfer_run_id)
+            repository.prune_transfer_state(
+                transfer_run_id,
+                [track.internal_id for track in playlist.tracks],
+            )
     else:
         transfer_run_id, created = repository.get_or_create_run(run)
         logger.info("transfer run resolved", run_id=transfer_run_id, created=created)
@@ -531,6 +550,7 @@ def run_transfer_with_adapters(
         run_id=transfer_run_id,
         created=created,
         restart=restart,
+        resume_run_id=resume_run_id,
         dry_run=dry_run,
         source_platform=source.platform_name,
         destination_platform=destination.platform_name,
@@ -612,6 +632,81 @@ def run_transfer_with_adapters(
         report_paths=report_paths,
         metrics=metrics,
     )
+
+
+def _validate_resume_run(
+    repository: TransferRepository,
+    transfer_run_id: str,
+    run: TransferRun,
+    *,
+    destination_target_type: str,
+) -> str:
+    try:
+        run_record = repository.load_run(transfer_run_id)
+    except NoResultFound as exc:
+        raise ValueError(f"configured run_id {transfer_run_id} was not found") from exc
+
+    issues: list[str] = []
+    playlist = run.source_playlist
+    source_playlist_id = playlist.platform_playlist_id if playlist else None
+    configured_destination_id = _optional_text(run.destination_playlist_id)
+    metadata = run_record.metadata or {}
+    persisted_target_type = metadata.get("destination_target_type")
+
+    if run_record.source_platform != run.source_platform:
+        issues.append(
+            f"source_platform is {run_record.source_platform}, not {run.source_platform}"
+        )
+    if run_record.destination_platform != run.destination_platform:
+        issues.append(
+            "destination_platform is "
+            f"{run_record.destination_platform}, not {run.destination_platform}"
+        )
+    if run_record.source_playlist_id != source_playlist_id:
+        issues.append(
+            "source_playlist is "
+            f"{run_record.source_playlist_id or '<missing>'}, not "
+            f"{source_playlist_id or '<missing>'}"
+        )
+    if bool(run_record.dry_run) != bool(run.dry_run):
+        mode = "match" if run_record.dry_run else "write"
+        requested_mode = "match" if run.dry_run else "write"
+        issues.append(f"run mode is {mode}, not {requested_mode}")
+    if "dry_run" in metadata and bool(metadata["dry_run"]) != bool(run.dry_run):
+        mode = "match" if metadata["dry_run"] else "write"
+        requested_mode = "match" if run.dry_run else "write"
+        issues.append(f"metadata dry_run mode is {mode}, not {requested_mode}")
+
+    requested_target_type = _destination_target_type(destination_target_type)
+    if persisted_target_type is None:
+        if requested_target_type != "playlist":
+            issues.append(
+                "persisted run does not record destination_target_type; "
+                "set commands.match.restart to true to create a new run for "
+                f"{requested_target_type}"
+            )
+    elif _destination_target_type(str(persisted_target_type)) != requested_target_type:
+        issues.append(
+            "destination_target_type is "
+            f"{persisted_target_type}, not {requested_target_type}"
+        )
+
+    if (
+        configured_destination_id is not None
+        and _optional_text(run_record.destination_playlist_id) != configured_destination_id
+    ):
+        issues.append(
+            "destination_playlist_id is "
+            f"{run_record.destination_playlist_id or '<missing>'}, not "
+            f"{configured_destination_id}"
+        )
+
+    if issues:
+        raise ValueError(
+            f"configured run_id {transfer_run_id} does not match current match config: "
+            + "; ".join(issues)
+        )
+    return transfer_run_id
 
 
 def _match_playlist_incrementally(
