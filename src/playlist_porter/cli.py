@@ -10,7 +10,7 @@ from types import TracebackType
 from loguru import logger
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
-from rich.table import Column
+from rich.table import Column, Table
 from sqlalchemy.exc import NoResultFound
 
 from playlist_porter import __version__
@@ -561,9 +561,17 @@ def _missing_match_run_id_message(
             "to create a new run"
         )
 
-    lines = [
-        f"{base}. Candidate runs for this config:",
-    ]
+    return f"{base}. Candidate runs for this config:\n{_resume_candidates_table(candidates)}"
+
+
+def _resume_candidates_table(candidates) -> str:
+    table = Table(show_lines=True)
+    table.add_column("Run ID", no_wrap=True)
+    table.add_column("Direction")
+    table.add_column("Source")
+    table.add_column("Target")
+    table.add_column("Updated")
+    table.add_column("Matched", justify="right")
     for candidate in candidates:
         timestamp = (
             candidate.updated_at
@@ -572,22 +580,24 @@ def _missing_match_run_id_message(
         )
         target_type = candidate.destination_target_type or "unknown"
         target_id = candidate.destination_playlist_id or "<none>"
-        create_name = (
-            f", create_playlist={candidate.create_playlist_name}"
-            if candidate.create_playlist_name
-            else ""
+        target = f"{target_type}:{target_id}"
+        if candidate.create_playlist_name:
+            target = f"{target}, create_playlist={candidate.create_playlist_name}"
+        table.add_row(
+            candidate.transfer_run_id,
+            f"{candidate.source_platform} -> {candidate.destination_platform}",
+            (
+                f"{candidate.source_playlist_id or '<missing>'} "
+                f"({candidate.source_playlist_name or 'unnamed'})"
+            ),
+            target,
+            timestamp,
+            f"{candidate.matched_track_count}/{candidate.source_track_count}",
         )
-        lines.append(
-            "- "
-            f"run_id={candidate.transfer_run_id}; "
-            f"direction={candidate.source_platform}->{candidate.destination_platform}; "
-            f"source={candidate.source_playlist_id or '<missing>'}"
-            f" ({candidate.source_playlist_name or 'unnamed'}); "
-            f"target={target_type}:{target_id}{create_name}; "
-            f"updated={timestamp}; "
-            f"matched={candidate.matched_track_count}/{candidate.source_track_count}"
-        )
-    return "\n".join(lines)
+    console = Console(width=160)
+    with console.capture() as capture:
+        console.print(table)
+    return capture.get().rstrip()
 
 
 def _validate_match_resume_config(

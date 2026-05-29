@@ -439,8 +439,16 @@ def test_match_without_run_id_and_restart_false_lists_candidate_runs(
     assert exit_code == 1
     assert candidate.transfer_run_id in output
     assert "Candidate runs for this config" in output
-    assert "direction=mock->mock" in output
-    assert "matched=4/4" in output
+    assert "Run ID" in output
+    assert "Direction" in output
+    assert "Source" in output
+    assert "Target" in output
+    assert "Updated" in output
+    assert "Matched" in output
+    assert "mock -> mock" in output
+    assert "source-playlist (Source)" in output
+    assert "playlist:<none>" in output
+    assert "4/4" in output
     assert json.loads(config_path.read_text(encoding="utf-8"))["run_id"] == ""
 
 
