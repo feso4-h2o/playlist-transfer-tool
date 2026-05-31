@@ -60,7 +60,7 @@ def _config_file(tmp_path, *, playlist_tracks, catalog_tracks, commands=None) ->
         "commands": {
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             }
         },
     }
@@ -85,6 +85,12 @@ def _set_config_values(config_path, **values) -> dict:
     payload.update(values)
     _write_json(config_path, payload)
     return payload
+
+
+def _config_run_id(config_path) -> str:
+    run_id = json.loads(config_path.read_text(encoding="utf-8"))["run_id"]
+    assert run_id
+    return run_id
 
 
 def _phase4_fixture(tmp_path):
@@ -148,8 +154,7 @@ def test_cli_match_persists_decisions_without_writes(tmp_path) -> None:
     exit_code = main(["match", "--config", str(config_path)])
 
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     decisions = repo.load_match_decisions(run_id)
 
     assert exit_code == 0
@@ -182,8 +187,7 @@ def test_mock_source_track_link_evidence_persists_to_match_decision(tmp_path) ->
     main(["match", "--config", str(config_path)])
 
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     decision = repo.load_match_decisions(run_id)[0]
     assert decision.source_track.platform_track_id == "200030089:1"
     assert decision.evidence["source_qqmusic_songmid"] == "001abcDEFghi"
@@ -198,9 +202,12 @@ def test_repeated_dry_run_refreshes_existing_fixture_tracks(tmp_path) -> None:
 
     main(["match", "--config", str(config_path)])
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     first_metrics = repo.load_metrics(run_id)
+    _set_config_values(
+        config_path,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
 
     main(["match", "--config", str(config_path)])
 
@@ -215,8 +222,7 @@ def test_repeated_dry_run_removes_stale_playlist_tracks(tmp_path) -> None:
     config_path, database_path, writes_path, _ = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     removed_track = next(
         track
         for track in repo.load_source_tracks(run_id)
@@ -228,6 +234,10 @@ def test_repeated_dry_run_removes_stale_playlist_tracks(tmp_path) -> None:
         status=MatchStatus.USER_REJECTED,
     )
     repo.record_write_success(run_id, removed_track.internal_id, "obsolete-destination")
+    _set_config_values(
+        config_path,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
 
     playlists_path = tmp_path / "fixtures" / "playlists.json"
     playlist_payload = json.loads(playlists_path.read_text(encoding="utf-8"))
@@ -263,8 +273,7 @@ def test_repeated_dry_run_preserves_current_review_and_write_state(tmp_path) -> 
     config_path, database_path, _, _ = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     decisions = repo.load_match_decisions(run_id)
     review_decision = next(
         decision
@@ -288,6 +297,10 @@ def test_repeated_dry_run_preserves_current_review_and_write_state(tmp_path) -> 
         run_id,
         exact_decision.source_track.internal_id,
         "dest-exact",
+    )
+    _set_config_values(
+        config_path,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
     )
     main(["match", "--config", str(config_path)])
 
@@ -366,7 +379,7 @@ def test_cli_prints_operational_errors_without_traceback(tmp_path, monkeypatch, 
 
 
 def test_match_uses_config_defaults_when_cli_args_are_omitted(tmp_path) -> None:
-    config_path, database_path, _, reports_path = _config_file(
+    config_path, _, _, reports_path = _config_file(
         tmp_path,
         playlist_tracks=[
             {
@@ -387,20 +400,224 @@ def test_match_uses_config_defaults_when_cli_args_are_omitted(tmp_path) -> None:
         commands={
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             }
         },
     )
 
     exit_code = main(["match", "--config", str(config_path)])
 
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
+    run_id = _config_run_id(config_path)
     assert exit_code == 0
-    assert run_id is not None
     report_dir = reports_path / run_id[:8]
     assert list(report_dir.glob("summary-*-match.json"))
     assert json.loads(config_path.read_text(encoding="utf-8"))["run_id"] == run_id
+
+
+def test_match_without_run_id_and_restart_false_lists_candidate_runs(
+    tmp_path,
+    capsys,
+) -> None:
+    config_path, database_path, writes_path, _ = _phase4_fixture(tmp_path)
+    config = PorterConfig(
+        database_path=database_path,
+        report_output_dir=tmp_path / "reports",
+        mock_source_playlists_path=tmp_path / "fixtures" / "playlists.json",
+        mock_destination_catalog_path=tmp_path / "fixtures" / "catalog.json",
+        mock_writes_path=writes_path,
+    )
+    candidate = _run_mock_match(config)
+    _set_config_values(
+        config_path,
+        run_id="",
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
+
+    exit_code = main(["match", "--config", str(config_path)])
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert candidate.transfer_run_id in output
+    assert "Candidate runs for this config" in output
+    assert "Run ID" in output
+    assert "Direction" in output
+    assert "Source" in output
+    assert "Target" in output
+    assert "Updated" in output
+    assert "Matched" in output
+    assert "mock -> mock" in output
+    assert "source-playlist (Source)" in output
+    assert "playlist:<none>" in output
+    assert "4/4" in output
+    assert json.loads(config_path.read_text(encoding="utf-8"))["run_id"] == ""
+
+
+def test_match_without_run_id_and_restart_false_explains_new_run(
+    tmp_path,
+    capsys,
+) -> None:
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
+    _set_config_values(
+        config_path,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
+
+    exit_code = main(["match", "--config", str(config_path)])
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert "run_id is required when commands.match.restart is false" in output
+    assert "set commands.match.restart to true" in output
+    assert json.loads(config_path.read_text(encoding="utf-8"))["run_id"] == ""
+
+
+def test_match_resume_uses_configured_run_id_over_resume_key(tmp_path) -> None:
+    config_path, database_path, writes_path, _ = _phase4_fixture(tmp_path)
+    config = PorterConfig(
+        database_path=database_path,
+        report_output_dir=tmp_path / "reports",
+        mock_source_playlists_path=tmp_path / "fixtures" / "playlists.json",
+        mock_destination_catalog_path=tmp_path / "fixtures" / "catalog.json",
+        mock_writes_path=writes_path,
+    )
+    deterministic = _run_mock_match(config)
+    assert main(["match", "--config", str(config_path)]) == 0
+    configured_run_id = _config_run_id(config_path)
+    assert configured_run_id != deterministic.transfer_run_id
+    _set_config_values(
+        config_path,
+        run_id=configured_run_id,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
+
+    assert main(["match", "--config", str(config_path)]) == 0
+
+    assert _config_run_id(config_path) == configured_run_id
+
+
+def test_match_restart_true_creates_new_run_even_with_configured_run_id(tmp_path) -> None:
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
+    assert main(["match", "--config", str(config_path)]) == 0
+    first_run_id = _config_run_id(config_path)
+    _set_config_values(
+        config_path,
+        run_id=first_run_id,
+        commands={"match": {"source_playlist": "source-playlist", "restart": True}},
+    )
+
+    assert main(["match", "--config", str(config_path)]) == 0
+
+    assert _config_run_id(config_path) != first_run_id
+
+
+def test_match_resume_rejects_configured_run_id_mismatch(tmp_path, capsys) -> None:
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
+    assert main(["match", "--config", str(config_path)]) == 0
+    run_id = _config_run_id(config_path)
+    playlists_path = tmp_path / "fixtures" / "playlists.json"
+    payload = json.loads(playlists_path.read_text(encoding="utf-8"))
+    payload["playlists"].append(
+        {
+            "id": "other-playlist",
+            "name": "Other",
+            "tracks": [
+                {
+                    "id": "source-exact",
+                    "title": "Alpha",
+                    "artists": ["Exact Artist"],
+                    "duration_seconds": 180,
+                    "isrc": "ISRC1",
+                }
+            ],
+        }
+    )
+    _write_json(playlists_path, payload)
+    _set_config_values(
+        config_path,
+        run_id=run_id,
+        commands={"match": {"source_playlist": "other-playlist", "restart": False}},
+    )
+
+    exit_code = main(["match", "--config", str(config_path)])
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert "does not match current match config" in output
+    assert "source_playlist is source-playlist, not other-playlist" in output
+    assert json.loads(config_path.read_text(encoding="utf-8"))["run_id"] == run_id
+
+
+def test_match_resume_completed_run_refreshes_reports(tmp_path) -> None:
+    config_path, database_path, _, reports_path = _phase4_fixture(tmp_path)
+    assert main(["match", "--config", str(config_path)]) == 0
+    run_id = _config_run_id(config_path)
+    repo = TransferRepository(database_path)
+    repo.mark_run_completed(run_id)
+    _set_config_values(
+        config_path,
+        run_id=run_id,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
+
+    assert main(["match", "--config", str(config_path)]) == 0
+
+    assert _config_run_id(config_path) == run_id
+    assert list((reports_path / run_id[:8]).glob("summary-*-match.json"))
+
+
+def test_match_resume_supports_source_playlist_growth(tmp_path) -> None:
+    config_path, database_path, _, _ = _config_file(
+        tmp_path,
+        playlist_tracks=[
+            {
+                "id": "source-1",
+                "title": "Alpha",
+                "artists": ["Artist"],
+                "duration_seconds": 180,
+            }
+        ],
+        catalog_tracks=[
+            {
+                "id": "dest-1",
+                "title": "Alpha",
+                "artists": ["Artist"],
+                "duration_seconds": 180,
+            },
+            {
+                "id": "dest-2",
+                "title": "Beta",
+                "artists": ["Artist"],
+                "duration_seconds": 180,
+            },
+        ],
+    )
+    assert main(["match", "--config", str(config_path)]) == 0
+    run_id = _config_run_id(config_path)
+    playlists_path = tmp_path / "fixtures" / "playlists.json"
+    payload = json.loads(playlists_path.read_text(encoding="utf-8"))
+    payload["playlists"][0]["tracks"].append(
+        {
+            "id": "source-2",
+            "title": "Beta",
+            "artists": ["Artist"],
+            "duration_seconds": 180,
+        }
+    )
+    _write_json(playlists_path, payload)
+    _set_config_values(
+        config_path,
+        run_id=run_id,
+        commands={"match": {"source_playlist": "source-playlist", "restart": False}},
+    )
+
+    assert main(["match", "--config", str(config_path)]) == 0
+
+    repo = TransferRepository(database_path)
+    assert _config_run_id(config_path) == run_id
+    assert [
+        decision.source_track.platform_track_id
+        for decision in repo.load_match_decisions(run_id)
+    ] == ["source-1", "source-2"]
 
 
 def test_config_owned_match_cli_args_are_rejected(tmp_path) -> None:
@@ -425,7 +642,7 @@ def test_config_owned_match_cli_args_are_rejected(tmp_path) -> None:
         commands={
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             }
         },
     )
@@ -719,7 +936,7 @@ def test_match_rejects_liked_songs_create_playlist_config(tmp_path, capsys) -> N
         commands={
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             },
             "write": {
                 "create_playlist": "Copied",
@@ -745,7 +962,7 @@ def test_match_rejects_spotify_liked_songs_destination_playlist_id(tmp_path, cap
         commands={
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             },
             "write": {
                 "create_playlist": "",
@@ -832,7 +1049,7 @@ def test_match_allows_mock_liked_songs_without_destination_playlist_id(tmp_path)
         commands={
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             },
             "write": {
                 "create_playlist": "",
@@ -913,8 +1130,7 @@ def test_export_reports_include_expected_columns_and_region_reason(tmp_path) -> 
     config_path, database_path, _, reports_path = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(config_path, run_id=run_id, report_format="both")
 
     exit_code = main(["export-report", "--config", str(config_path)])
@@ -937,8 +1153,7 @@ def test_review_and_export_report_use_config_defaults(tmp_path) -> None:
     config_path, database_path, _, reports_path = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
     repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     review_decision = next(
         decision
         for decision in repo.load_match_decisions(run_id)
@@ -966,11 +1181,9 @@ def test_review_and_export_report_use_config_defaults(tmp_path) -> None:
 
 
 def test_review_uses_configured_pending_only_default(tmp_path, monkeypatch) -> None:
-    config_path, database_path, _, _ = _phase4_fixture(tmp_path)
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(
         config_path,
         run_id=run_id,
@@ -1052,11 +1265,9 @@ def test_match_uses_progress_when_debug_log_is_enabled(tmp_path, monkeypatch) ->
 
 
 def test_write_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) -> None:
-    config_path, database_path, _, _ = _phase4_fixture(tmp_path)
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
     assert main(["match", "--config", str(config_path)]) == 0
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(
         config_path,
         run_id=run_id,
@@ -1089,11 +1300,9 @@ def test_write_uses_progress_in_default_interactive_mode(tmp_path, monkeypatch) 
 
 
 def test_write_finishes_progress_before_summary_rendering(tmp_path, monkeypatch) -> None:
-    config_path, database_path, _, _ = _phase4_fixture(tmp_path)
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
     assert main(["match", "--config", str(config_path)]) == 0
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(
         config_path,
         run_id=run_id,
@@ -1210,12 +1419,10 @@ def test_match_prints_match_summary_title(tmp_path, capsys) -> None:
 
 
 def test_write_prints_write_summary_title(tmp_path, capsys) -> None:
-    config_path, database_path, _, _ = _phase4_fixture(tmp_path)
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
     assert main(["match", "--config", str(config_path)]) == 0
     capsys.readouterr()
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(
         config_path,
         run_id=run_id,
@@ -1231,11 +1438,9 @@ def test_write_prints_write_summary_title(tmp_path, capsys) -> None:
 
 
 def test_export_reports_do_not_overwrite_same_second_snapshot(tmp_path, monkeypatch) -> None:
-    config_path, database_path, _, reports_path = _phase4_fixture(tmp_path)
+    config_path, _, _, reports_path = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(config_path, run_id=run_id, report_format="json")
     monkeypatch.setattr(exports_module, "_short_timestamp", lambda: "143022")
 
@@ -1250,11 +1455,9 @@ def test_export_reports_do_not_overwrite_same_second_snapshot(tmp_path, monkeypa
 
 
 def test_existing_run_direction_must_match_top_level_config(tmp_path, capsys) -> None:
-    config_path, database_path, _, _ = _phase4_fixture(tmp_path)
+    config_path, _, _, _ = _phase4_fixture(tmp_path)
     main(["match", "--config", str(config_path)])
-    repo = TransferRepository(database_path)
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(config_path, run_id=run_id, destination_platform="spotify")
 
     exit_code = main(["export-report", "--config", str(config_path)])

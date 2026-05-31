@@ -10,7 +10,8 @@ from types import TracebackType
 from loguru import logger
 from rich.console import Console
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
-from rich.table import Column
+from rich.table import Column, Table
+from sqlalchemy.exc import NoResultFound
 
 from playlist_porter import __version__
 from playlist_porter.config import (
@@ -143,6 +144,30 @@ def _main(argv: list[str] | None = None) -> int:
             destination_playlist_id=write_defaults.destination_playlist_id,
             create_playlist=write_defaults.create_playlist,
         )
+        restart = bool(_coalesce(defaults.restart, False))
+        resume_run_id = None if restart else config.run_id
+        if not restart:
+            repository = TransferRepository(config.database_path)
+            if resume_run_id is None:
+                raise ValueError(
+                    _missing_match_run_id_message(
+                        repository,
+                        source_platform=source_platform,
+                        destination_platform=destination_platform,
+                        source_playlist_id=source_playlist,
+                        destination_target_type=write_defaults.destination_target_type,
+                        destination_playlist_id=write_defaults.destination_playlist_id,
+                    )
+                )
+            _validate_match_resume_config(
+                repository,
+                resume_run_id,
+                source_platform=source_platform,
+                destination_platform=destination_platform,
+                source_playlist_id=source_playlist,
+                destination_target_type=write_defaults.destination_target_type,
+                destination_playlist_id=write_defaults.destination_playlist_id,
+            )
         logger.info(
             "match command resolved",
             source_platform=source_platform,
@@ -150,7 +175,8 @@ def _main(argv: list[str] | None = None) -> int:
             database_path=str(config.database_path),
             output_dir=str(config.report_output_dir),
             output_format=config.report_format,
-            restart=bool(_coalesce(defaults.restart, False)),
+            restart=restart,
+            resume_run_id=resume_run_id,
         )
         try:
             with _progress_context(logging_setup) as progress_reporter:
@@ -160,7 +186,8 @@ def _main(argv: list[str] | None = None) -> int:
                     destination_platform=destination_platform,
                     source_playlist_id=source_playlist,
                     dry_run=True,
-                    restart=_coalesce(defaults.restart, False),
+                    restart=restart,
+                    resume_run_id=resume_run_id,
                     destination_playlist_id=write_defaults.destination_playlist_id,
                     create_playlist_name=write_defaults.create_playlist,
                     destination_target_type=write_defaults.destination_target_type,
@@ -453,6 +480,20 @@ def _coalesce(*values):
     return None
 
 
+def _optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _destination_target_type(value: str | None) -> str:
+    target_type = _optional_text(value) or "playlist"
+    if target_type not in {"playlist", "liked_songs"}:
+        raise ValueError("destination_target_type must be one of playlist, liked_songs")
+    return target_type
+
+
 def _required(value, *, setting: str):
     if value is None:
         raise SystemExit(f"{setting} is required; set it in config")
@@ -492,6 +533,140 @@ def _resolve_platform(value: str | None, *, setting: str):
     if platform not in {"mock", "spotify", "qqmusic"}:
         raise SystemExit(f"{setting} must be one of mock, spotify, qqmusic")
     return platform
+
+
+def _missing_match_run_id_message(
+    repository: TransferRepository,
+    *,
+    source_platform: str,
+    destination_platform: str,
+    source_playlist_id: str,
+    destination_target_type: str,
+    destination_playlist_id: str | None,
+) -> str:
+    candidates = repository.list_match_resume_candidates(
+        source_platform=source_platform,
+        destination_platform=destination_platform,
+        source_playlist_id=source_playlist_id,
+        destination_target_type=destination_target_type,
+        destination_playlist_id=destination_playlist_id,
+    )
+    base = (
+        "run_id is required when commands.match.restart is false; "
+        "set run_id to resume an existing match run"
+    )
+    if not candidates:
+        return (
+            f"{base}, or set commands.match.restart to true and rerun "
+            "to create a new run"
+        )
+
+    return f"{base}. Candidate runs for this config:\n{_resume_candidates_table(candidates)}"
+
+
+def _resume_candidates_table(candidates) -> str:
+    table = Table(show_lines=True)
+    table.add_column("Run ID", no_wrap=True)
+    table.add_column("Direction")
+    table.add_column("Source")
+    table.add_column("Target")
+    table.add_column("Updated")
+    table.add_column("Matched", justify="right")
+    for candidate in candidates:
+        timestamp = (
+            candidate.updated_at
+            or candidate.completed_at
+            or candidate.started_at
+        )
+        target_type = candidate.destination_target_type or "unknown"
+        target_id = candidate.destination_playlist_id or "<none>"
+        target = f"{target_type}:{target_id}"
+        if candidate.create_playlist_name:
+            target = f"{target}, create_playlist={candidate.create_playlist_name}"
+        table.add_row(
+            candidate.transfer_run_id,
+            f"{candidate.source_platform} -> {candidate.destination_platform}",
+            (
+                f"{candidate.source_playlist_id or '<missing>'} "
+                f"({candidate.source_playlist_name or 'unnamed'})"
+            ),
+            target,
+            timestamp,
+            f"{candidate.matched_track_count}/{candidate.source_track_count}",
+        )
+    console = Console(width=160)
+    with console.capture() as capture:
+        console.print(table)
+    return capture.get().rstrip()
+
+
+def _validate_match_resume_config(
+    repository: TransferRepository,
+    run_id: str,
+    *,
+    source_platform: str,
+    destination_platform: str,
+    source_playlist_id: str,
+    destination_target_type: str,
+    destination_playlist_id: str | None,
+) -> None:
+    try:
+        run_record = repository.load_run(run_id)
+    except NoResultFound as exc:
+        raise ValueError(f"configured run_id {run_id} was not found") from exc
+
+    issues: list[str] = []
+    metadata = run_record.metadata or {}
+    if run_record.source_platform != source_platform:
+        issues.append(
+            f"source_platform is {run_record.source_platform}, not {source_platform}"
+        )
+    if run_record.destination_platform != destination_platform:
+        issues.append(
+            "destination_platform is "
+            f"{run_record.destination_platform}, not {destination_platform}"
+        )
+    if run_record.source_playlist_id != source_playlist_id:
+        issues.append(
+            "source_playlist is "
+            f"{run_record.source_playlist_id or '<missing>'}, not {source_playlist_id}"
+        )
+    if not bool(run_record.dry_run):
+        issues.append("run mode is write, not match")
+    if "dry_run" in metadata and not bool(metadata["dry_run"]):
+        issues.append("metadata dry_run mode is write, not match")
+
+    persisted_target_type = metadata.get("destination_target_type")
+    requested_target_type = _destination_target_type(destination_target_type)
+    if persisted_target_type is None:
+        if requested_target_type != "playlist":
+            issues.append(
+                "persisted run does not record destination_target_type; "
+                "set commands.match.restart to true to create a new run for "
+                f"{requested_target_type}"
+            )
+    elif _destination_target_type(str(persisted_target_type)) != requested_target_type:
+        issues.append(
+            "destination_target_type is "
+            f"{persisted_target_type}, not {requested_target_type}"
+        )
+
+    configured_destination_id = _optional_text(destination_playlist_id)
+    if (
+        configured_destination_id is not None
+        and _optional_text(run_record.destination_playlist_id) != configured_destination_id
+    ):
+        issues.append(
+            "destination_playlist_id is "
+            f"{run_record.destination_playlist_id or '<missing>'}, not "
+            f"{configured_destination_id}"
+        )
+
+    if issues:
+        raise ValueError(
+            f"configured run_id {run_id} does not match current match config: "
+            + "; ".join(issues)
+        )
 
 
 def _validate_run_direction(

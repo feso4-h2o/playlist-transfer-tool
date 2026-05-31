@@ -102,7 +102,7 @@ def _config_file(tmp_path, *, extra_payload=None):
         "commands": {
             "match": {
                 "source_playlist": "source-playlist",
-                "restart": False,
+                "restart": True,
             }
         },
     }
@@ -116,6 +116,12 @@ def _set_config_values(config_path, **values) -> None:
     payload = json.loads(config_path.read_text(encoding="utf-8"))
     payload.update(values)
     _write_json(config_path, payload)
+
+
+def _config_run_id(config_path) -> str:
+    run_id = json.loads(config_path.read_text(encoding="utf-8"))["run_id"]
+    assert run_id
+    return run_id
 
 
 def test_default_logging_does_not_create_log_files(tmp_path, monkeypatch) -> None:
@@ -203,8 +209,7 @@ def test_debug_log_includes_review_diagnostics(tmp_path, monkeypatch) -> None:
     config_path = _config_file(tmp_path)
     assert main(["match", "--config", str(config_path)]) == 0
     repo = TransferRepository(tmp_path / "state" / "transfer.sqlite")
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     decision = repo.load_match_decisions(run_id)[0]
 
     exit_code = main(
@@ -236,9 +241,7 @@ def test_debug_log_includes_write_diagnostics(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     config_path = _config_file(tmp_path)
     assert main(["match", "--config", str(config_path)]) == 0
-    repo = TransferRepository(tmp_path / "state" / "transfer.sqlite")
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(
         config_path,
         run_id=run_id,
@@ -268,9 +271,7 @@ def test_debug_log_includes_export_diagnostics(tmp_path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     config_path = _config_file(tmp_path)
     assert main(["match", "--config", str(config_path)]) == 0
-    repo = TransferRepository(tmp_path / "state" / "transfer.sqlite")
-    run_id = repo.find_run_id("mock|mock|source-playlist||dry-run")
-    assert run_id is not None
+    run_id = _config_run_id(config_path)
     _set_config_values(config_path, run_id=run_id)
 
     exit_code = main(["export-report", "--config", str(config_path), "-l"])
